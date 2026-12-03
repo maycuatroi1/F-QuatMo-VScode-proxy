@@ -64,6 +64,34 @@ test("Prompt Log uses the same monitor records, window and duplicate handling",a
     expect(sessionStates.get(`${code}:S1`)!.tokensConsumed).toBe(0);
   }finally{f.cleanup();}
 });
+test("Prompt Log restores exact saved IEM from local or S3 without adding proxy-only turns",async()=>{
+  const created=1700000000000;
+  for (const source of ["local","s3"]) {
+    const code=`WINDOW_IEM_${source.toUpperCase()}`,f=fixture(code,created);
+    const classification={currentLabel:"mixed",overallLabel:"mixed",iScoreTurn:1,eScoreTurn:0.9,iScoreS:1,eScoreS:0.9,windowSize:1,features:{i2:0.85,e1:0.9,c1:0.85}};
+    const raw=[{createdAt:created+1,timestamp:created+22000,prompt:"fixture",conversationId:"thread",classification,featureVector:classification.features},
+      {createdAt:created+2,prompt:"proxy only",classification}];
+    const original=JSON.stringify(raw);
+    f.write("S1/exam_records/R/ai_interactions.jsonl",JSON.stringify({timestamp:created+2000,type:"chat_request",payload:{requestId:`chat-${created+1}-fixture`,prompt:"fixture"}}));
+    if (source==="local") f.write("s1.json",original);
+    const spies=source==="s3"?[
+      spyOn(s3Storage,"isAvailable").mockReturnValue(true),
+      spyOn(s3Storage,"listStudentExamRecords").mockResolvedValue([]),
+      spyOn(s3Storage,"getStudentPromptLog").mockResolvedValue(raw),
+    ]:[];
+    try {
+      const response=await app.request(`/admin/visualize/sessions/${code}/accounts/S1/prompt-log`,{headers:admin});
+      expect(response.status).toBe(200);
+      const body=await response.json();
+      expect(body.turns).toHaveLength(1);
+      expect(body.turns[0]).toMatchObject({createdAt:new Date(created+1).toISOString(),prompt:"fixture",classification,featureVector:classification.features,conversationId:"thread",source:"client_reconstructed"});
+      expect(sessionStates.get(`${code}:S1`)!.tokensConsumed).toBe(0);
+      if (source==="local") expect(fs.readFileSync(path.join(f.root,"s1.json"),"utf8")).toBe(original);
+      else expect(spies[2]).toHaveBeenCalledWith(code,"S1");
+    } finally {spies.forEach(s=>s.mockRestore());f.cleanup();}
+  }
+});
+
 test("historical session export never overwrites its manifest, even without in-memory state",async()=>{
   const code="WINDOW_EXPORT",f=fixture(code),manifest='{"createdAt":1700000000000,"durationMinutes":1000,"students":[{"studentId":"S1","loginTimestamp":1700000000}]}';
   f.write("session_manifest.json",manifest);f.write("S1/events.jsonl","{\"timestamp\":1700000000001}\n");sessions.delete(code);

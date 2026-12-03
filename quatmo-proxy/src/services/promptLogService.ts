@@ -85,12 +85,10 @@ export function isGhostPromptTurn(turn: PromptTurnRecord): boolean {
   );
 }
 
-export async function reconcileStudentPromptTurns(
-  sessionCode: string,
+export async function readStudentProxyTurns(
   studentId: string,
   sessionDir: string,
-): Promise<{ turns: PromptTurnRecord[]; wasRepaired: boolean; source: string }> {
-  const { reconcilePromptTurns } = await import("../shared/promptTurns");
+): Promise<PromptTurnRecord[]> {
   const id = studentId.toUpperCase();
   const entries = fs.existsSync(sessionDir) ? await fs.promises.readdir(sessionDir) : [];
   const find = (name: string) => path.join(sessionDir, entries.find((e) => e.toUpperCase() === name.toUpperCase()) || name);
@@ -109,6 +107,20 @@ export async function reconcileStudentPromptTurns(
       } catch {}
     }
   }
+  return rawTurns;
+}
+
+export async function reconcileStudentPromptTurns(
+  sessionCode: string,
+  studentId: string,
+  sessionDir: string,
+): Promise<{ turns: PromptTurnRecord[]; wasRepaired: boolean; source: string }> {
+  const { reconcilePromptTurns } = await import("../shared/promptTurns");
+  const rawTurns = await readStudentProxyTurns(studentId, sessionDir);
+  const id = studentId.toUpperCase();
+  const entries = fs.existsSync(sessionDir) ? await fs.promises.readdir(sessionDir) : [];
+  const find = (name: string) => path.join(sessionDir, entries.find((e) => e.toUpperCase() === name.toUpperCase()) || name);
+  const jsonPath = find(id + ".json");
   const interactions: any[] = [];
   const legacyFile = path.join(find(id), "ai_interactions.jsonl");
   if (fs.existsSync(legacyFile)) {

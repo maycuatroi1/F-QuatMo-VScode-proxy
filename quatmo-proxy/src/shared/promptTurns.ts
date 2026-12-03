@@ -6,6 +6,35 @@ export function requestTime(turn: any): number | null {
   return toMs(turn?.createdAt) ?? (encoded ? toMs(encoded[1]) : null) ?? toMs(turn?.timestamp);
 }
 
+// Monitor determines membership/timing; proxy logs only enrich uniquely linked turns.
+export function enrichPromptEvaluations(turns: any[], rawTurns: any[]): any[] {
+  const raw = deduplicateRecords(rawTurns).filter((entry) => entry && typeof entry === "object");
+  const candidates = turns.map((turn) => {
+    if (turn.associationStatus === "DUPLICATE_CONFLICT") return [];
+    return raw.filter((entry) => {
+      if (entry.associationStatus === "DUPLICATE_CONFLICT") return false;
+      if (turn.conversationId && entry.conversationId && turn.conversationId !== entry.conversationId) return false;
+      if (turn.requestId && entry.requestId) return turn.requestId === entry.requestId;
+      const time = requestTime(turn);
+      if (!turn.prompt || turn.prompt !== entry.prompt) return false;
+      if (time !== null && toMs(entry.createdAt) === time) return true;
+      // Older proxy/client clocks differ; require the entire response too, never a fuzzy time match.
+      return typeof turn.output === "string" && turn.output.length > 0 && turn.output === entry.output;
+    });
+  });
+  return turns.map((turn, index) => {
+    const matches = candidates[index];
+    if (matches.length !== 1 || candidates.filter((list) => list.includes(matches[0])).length !== 1) return turn;
+    const entry = matches[0];
+    return {
+      ...turn,
+      ...(entry.classification ? { classification: entry.classification } : {}),
+      ...(entry.featureVector ? { featureVector: entry.featureVector } : {}),
+      ...(!turn.conversationId && entry.conversationId ? { conversationId: entry.conversationId } : {}),
+    };
+  });
+}
+
 export function reconcilePromptTurns(rawTurns: any[] = [], interactions: any[] = []): any[] {
   const turns = deduplicateRecords(rawTurns).map((t) => ({ ...t }));
   const records = deduplicateRecords(interactions);
