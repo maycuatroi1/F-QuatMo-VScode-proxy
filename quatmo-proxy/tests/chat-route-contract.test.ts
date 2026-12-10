@@ -44,33 +44,51 @@ test("chat plain/stream responses preserve upstream configuration and SSE wire f
   process.env.CUSTOM_MODEL_NAME = "gemma-fixture";
   process.env.MAX_OUTPUT_TOKENS = "256";
   const seen: any[] = [];
+  const guardPrompts: string[] = [];
   globalThis.fetch = (async (url: any, options: any) => {
     const body = JSON.parse(options.body);
-    if (String(url).includes("classifier-fixture")) return Response.json({ choices: [{ message: { content: JSON.stringify({ allowed: true }) } }] });
+    if (String(url).includes("classifier-fixture")) {
+      if (body.messages[0].content.includes("guardrail")) guardPrompts.push(body.messages[0].content);
+      return Response.json({ choices: [{ message: { content: JSON.stringify({ allowed: true }) } }] });
+    }
     expect(String(url)).toBe("http://chat-fixture.test/v1/chat/completions");
     seen.push(body);
-    if (!body.stream) return Response.json({ choices: [{ message: { role: "assistant", content: "A while loop repeats statements." } }], usage: { prompt_tokens: 10, completion_tokens: 8, total_tokens: 18 } });
-    const chunks = ["A while loop ", "repeats statements."].map((content) => 'data: ' + JSON.stringify({ id: "fixture", choices: [{ index: 0, delta: { content }, finish_reason: null }] }) + '\n\n');
+    const answer = body.messages.at(-1).content.includes("Giải thích") ? "Vòng lặp while lặp lại các câu lệnh." : "A while loop repeats statements.";
+    if (!body.stream) return Response.json({ choices: [{ message: { role: "assistant", content: answer } }], usage: { prompt_tokens: 10, completion_tokens: 8, total_tokens: 18 } });
+    const chunks = [answer.slice(0, 15), answer.slice(15)].map((content) => 'data: ' + JSON.stringify({ id: "fixture", choices: [{ index: 0, delta: { content }, finish_reason: null }] }) + '\n\n');
     chunks.push('data: ' + JSON.stringify({ id: "fixture", choices: [{ index: 0, delta: {}, finish_reason: "stop" }] }) + '\n\ndata: [DONE]\n\n');
     return new Response(new ReadableStream({ start(controller) { for (const chunk of chunks) controller.enqueue(new TextEncoder().encode(chunk)); controller.close(); } }), { headers: { "Content-Type": "text/event-stream" } });
   }) as typeof fetch;
   const token = await userToken("SECHATWIRE");
   try {
-    for (const stream of [false, true]) {
-      const response = await app.request("/v1/chat/completions", { method: "POST", headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json", "x-client-type": "quatmo-code" },
-        body: JSON.stringify({ model: "client-model", stream, max_tokens: 100000, messages: [{ role: "user", content: "Explain a while loop in Python." }] }) });
-      expect(response.status).toBe(200);
-      if (stream) {
-        expect(response.headers.get("Content-Type")).toContain("text/event-stream");
-        const text = await response.text();
-        expect(text).toContain("data: [DONE]");
-        expect(text).toContain("A while loop");
-      } else expect((await response.json()).choices[0].message.content).toContain("A while loop");
-      for (let i = 0; i < 80 && await redisStore.isEvaluationPending(token); i++) await new Promise((resolve) => setTimeout(resolve, 25));
-      expect(await redisStore.isEvaluationPending(token)).toBe(false);
+    for (const prompt of ["Explain a while loop in Python.", "Giải thích vòng lặp while trong Python.", "Giải thích while loop và print('xin chào') trong Python."]) {
+      for (const stream of [false, true]) {
+        const response = await app.request("/v1/chat/completions", { method: "POST", headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json", "x-client-type": "quatmo-code" },
+          body: JSON.stringify({ model: "client-model", stream, max_tokens: 100000, messages: [{ role: "user", content: prompt }] }) });
+        expect(response.status).toBe(200);
+        const expected = prompt.includes("Giải thích") ? "Vòng lặp while" : "A while loop";
+        if (stream) {
+          expect(response.headers.get("Content-Type")).toContain("text/event-stream");
+          const text = await response.text();
+          expect(text).toContain("data: [DONE]");
+          expect(text).toContain(expected);
+        } else expect((await response.json()).choices[0].message.content).toContain(expected);
+        for (let i = 0; i < 80 && await redisStore.isEvaluationPending(token); i++) await new Promise((resolve) => setTimeout(resolve, 25));
+        expect(await redisStore.isEvaluationPending(token)).toBe(false);
+      }
     }
-    expect(seen).toHaveLength(2);
-    for (const body of seen) { expect(body.model).toBe("gemma-fixture"); expect(body.max_tokens).toBeLessThanOrEqual(256); }
+    expect(seen).toHaveLength(6);
+    for (const body of seen) {
+      expect(body.model).toBe("gemma-fixture");
+      expect(body.max_tokens).toBeLessThanOrEqual(256);
+      expect(body.messages[0].content).toContain("Vietnamese and English are both allowed");
+      expect(body.messages[0].content).not.toMatch(/English only|ONLY in English|NEVER use Vietnamese/i);
+    }
+    expect(guardPrompts.length).toBeGreaterThanOrEqual(12);
+    for (const prompt of guardPrompts) {
+      expect(prompt).toContain("Vietnamese and English are both allowed");
+      expect(prompt).not.toMatch(/English Only|LANGUAGE_NOT_ENGLISH/i);
+    }
   } finally {
     globalThis.fetch = oldFetch;
     for (const name of names) { if (previous[name] === undefined) delete process.env[name]; else process.env[name] = previous[name]; }

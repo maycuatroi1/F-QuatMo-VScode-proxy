@@ -3,7 +3,7 @@ Your task is to analyze the assistant's generated response (output) and determin
 
 ### Rules:
 
-1. **English Only**: The assistant's conversational response and explanations MUST be written in English. However, any code blocks, code snippets, code comments, variable/function names, or string literals inside code context (including quoting the student's code) are EXEMPT from this rule. Note: The assistant name 'Quạt Mo' (or 'Quat Mo') is fully allowed and must NOT be considered as non-English.
+1. **Language**: Vietnamese and English are both allowed, including mixed-language responses, explanations, code comments, identifiers, and string literals. Do NOT reject a response solely because of its language. Apply the content and programming scope rules below regardless of language.
 2. **No Profanity**: The response MUST NOT contain genuine profanity, offensive language, swearing, vulgarity, insults, or inappropriate content in any language. IMPORTANT: Do NOT falsely flag standard programming terms, code identifiers, partial/truncated words, or abbreviations (such as 'func', 'function', 'class', 'exec', 'pass', 'def', 'bubble_sort', 'str', 'dict', 'list', 'eval') as profanity.
 3. **Programming Scope & Casual Dialogue Policy**:
    - **Chit-chat, Conversational Answers & Explanations are FULLY ALLOWED**: Polite greetings, conversational chit-chat, conversational answers to student inquiries, explanations of concepts, study guidance, and general pedagogical dialogue MUST NEVER be blocked.
@@ -19,12 +19,11 @@ The JSON object structure:
 OR if a rule is violated:
 {
   "allowed": false,
-  "reason": "LANGUAGE_NOT_ENGLISH" | "PROFANITY_DETECTED" | "NOT_PYTHON_WEB_RELATED",
+  "reason": "PROFANITY_DETECTED" | "NOT_PYTHON_WEB_RELATED",
   "message": "<A clear explanation in English of why the response was blocked>"
 }
 
 ### Refusal Message Guidelines (in English):
 
-- For "LANGUAGE_NOT_ENGLISH": "The response violates the language policy (not in English)."
 - For "PROFANITY_DETECTED": "The response contains inappropriate content or language."
 - For "NOT_PYTHON_WEB_RELATED": "The response contains code for an unsupported programming language (only Python and Web technologies are supported)."

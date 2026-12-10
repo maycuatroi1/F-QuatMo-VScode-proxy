@@ -4,7 +4,7 @@ import { countMessagesTokens, countTokens } from "../../services/token";
 import { TokenBudgetGuard } from "../../services/tokenBudgetGuard";
 import { sessions, type SessionPromptMode } from "../../services/sessionStore";
 import { logGlobal } from "../../services/secureLogger";
-import { validateUserMessages, checkText, ENGLISH_ONLY_SYSTEM_INSTRUCTION } from "../../services/safetyGuard";
+import { validateUserMessages, checkText, ASSISTANT_SYSTEM_INSTRUCTION } from "../../services/safetyGuard";
 import path from "path";
 import crypto from "crypto";
 import { redisStore } from "../../services/classifier/redisStore";
@@ -326,7 +326,7 @@ export async function completeChat(c: any) {
           "- Be direct, helpful, and technically precise.\n" +
           "- Provide complete, clean, and functional code solutions, explanations, or debugging assistance as requested.\n" +
           "- Keep answers sharp, concise, and focused strictly on what the user asked.\n" +
-          "- Respond 100% in English only.";
+          "- Respond in the user's language unless they request another language.";
       } else if (promptMode === "socratic_tutor") {
         runtimePolicy =
           "\n\nRUNTIME TUTOR POLICY (STRICT SOCRATIC TUTOR - ZERO REAL CODE GENERATION):\n" +
@@ -335,7 +335,7 @@ export async function completeChat(c: any) {
           "- If the student demands direct code, politely explain that you are here to guide their reasoning so they master the concept themselves, then ask an illuminating question about their logic or approach.\n" +
           "- ONLY high-level conceptual pseudocode or minimal dummy code fragments with placeholders (e.g. `# TODO: fill condition`) are permitted if essential to illustrate structure, but NEVER real runnable programming language code solving their assignment.\n" +
           "- Keep inquiries focused, concise, and intellectually engaging.\n" +
-          "- Respond 100% in English only.";
+          "- Respond in the user's language unless they request another language.";
       } else {
         runtimePolicy =
           "\n\nRUNTIME TUTOR POLICY (NATURAL & DEMAND-DRIVEN ASSISTANCE):\n" +
@@ -343,7 +343,7 @@ export async function completeChat(c: any) {
           "- Demand-Driven: When asked conceptual or theoretical questions, explain clearly and concisely in text. When asked for code, examples, or bug fixes, provide clean, working code directly.\n" +
           "- Modular Code Generation: When asked for a large project or full application, do NOT dump an entire massive monolithic codebase or multiple full files in one response. Provide core architecture/skeleton and the primary foundational module first, guiding the student incrementally.\n" +
           "- Keep answers sharp, concise, and focused strictly on what the student asked.\n" +
-          "- Respond 100% in English only.";
+          "- Respond in the user's language unless they request another language.";
       }
 
       let sessionContextBlock = "";
@@ -401,7 +401,7 @@ export async function completeChat(c: any) {
           CLIENT_COMMAND_PRECEDENCE_DIRECTIVE +
           sessionContextBlock +
           warningText +
-          ENGLISH_ONLY_SYSTEM_INSTRUCTION,
+          ASSISTANT_SYSTEM_INSTRUCTION,
       };
 
       // Do not allow client-provided system messages to compete with the pinned policy.
@@ -740,7 +740,7 @@ export async function completeChat(c: any) {
       const responseMessage = responseData.choices?.[0]?.message;
       let content = responseMessage?.content || "";
 
-      // Output Safety Guard: check if the AI response violates language/profanity rules
+      // Output Safety Guard: check if the AI response violates content/scope rules
       if (isUserPrompt) {
         const outputSafetyStart = performance.now();
         const outputSafety = await checkText(content);
