@@ -77,6 +77,7 @@ export async function getVisualizeStudentEventLog(c: any) {
         return c.json({
           sessionCode,
           studentId,
+          validityWindow: await getStudentSessionWindow(sessionCode, studentId),
           metadata: null,
           coreRecords: [],
           aiRecords: [],

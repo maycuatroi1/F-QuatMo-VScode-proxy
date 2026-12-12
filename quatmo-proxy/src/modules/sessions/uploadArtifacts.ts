@@ -13,6 +13,19 @@ interface JsonlRecord {
 import { toMs } from "../../shared/sessionTime";
 export { toMs };
 
+export function invalidJsonlLine(buffer: Buffer): number | null {
+  const lines = buffer.toString("utf8").replace(/^\uFEFF/, "").split(/\r?\n/);
+  for (let index = 0; index < lines.length; index++) {
+    if (!lines[index].trim()) continue;
+    try {
+      const record = JSON.parse(lines[index]);
+      if (!record || Array.isArray(record) || typeof record !== "object" ||
+          toMs(record.timestamp) === null || typeof record.type !== "string" || !record.type.trim()) return index + 1;
+    } catch { return index + 1; }
+  }
+  return null;
+}
+
 interface SanitizeResult {
   buffer: Buffer;
   totalLines: number;

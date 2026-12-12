@@ -10,7 +10,7 @@ import { MAX_UPLOAD_FILES, MAX_UPLOAD_BYTES } from "../../config/uploadLimits";
 import { verifyTokenSignatureOnly } from "./uploadToken";
 import { sessionEndMs } from "../../shared/sessionTime";
 import { withFileLock } from "../../services/promptLogService";
-import { sanitizeFilename, toMs, sanitizeJsonlBuffer, mergeJsonlBuffers, mergeMetadataBuffers } from "./uploadArtifacts";
+import { sanitizeFilename, toMs, sanitizeJsonlBuffer, mergeJsonlBuffers, mergeMetadataBuffers, invalidJsonlLine } from "./uploadArtifacts";
 
 export async function uploadSessionLogs(c: any) {
   const authHeader = c.req.header("Authorization");
@@ -184,6 +184,12 @@ export async function uploadSessionLogs(c: any) {
       { error: `Upload too large (max ${MAX_UPLOAD_BYTES} bytes).` },
       413,
     );
+  }
+
+  for (const file of uploadFiles) {
+    if (!/(^|\/)(events|ai_interactions)\.jsonl$/i.test(file.relativePath)) continue;
+    const line = invalidJsonlLine(file.buffer);
+    if (line !== null) return c.json({ error: `Invalid JSONL record in ${file.relativePath} at line ${line}: valid JSON, timestamp and type are required.` }, 400);
   }
 
   const targetDir = path.resolve(

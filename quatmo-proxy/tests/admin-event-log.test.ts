@@ -150,7 +150,10 @@ for (const [index, prefix] of ["/admin", "/v1/admin"].entries()) {
       expect(selected.coreRecords).toEqual([event(1000), event(2000)]);
       expect(artifacts.mock.calls).toContainEqual([code, "SEEVENT", "R2", "snapshot_start.zip"]);
       records.mockResolvedValue([]);
-      expect(await read(code)).toEqual({ sessionCode: code, studentId: "SEEVENT", metadata: null, coreRecords: [], aiRecords: [], availableRecords: [], initialFiles: {} });
+      expect(await read(code)).toEqual({ sessionCode: code, studentId: "SEEVENT", metadata: null, coreRecords: [], aiRecords: [], availableRecords: [], initialFiles: {}, validityWindow: {
+        status: "resolved", signinTimestamp: time, expireTimestamp: time + 60000,
+        durationMinutes: 1, graceSeconds: 0, ruleVersion: "scheduled-signin-v1",
+      } });
     } finally { available.mockRestore(); records.mockRestore(); artifacts.mockRestore(); upload.mockRestore(); data.cleanup(); }
   });
 

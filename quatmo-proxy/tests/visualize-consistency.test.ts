@@ -123,7 +123,7 @@ test("a fresh local instance preserves the remote snapshot/log baseline, never p
 test("concurrent uploads append evidence without rewriting IDs or losing either request",async()=>{
   const code="WINDOW_UPLOAD_RACE",created=Date.now(),f=fixture(code,created),token=await jwt(code,created);
   try{
-    const events=[{timestamp:created-1,groupId:91},{timestamp:created+7200000,groupId:4}];
+    const events=[{timestamp:created-1,type:"save",groupId:91},{timestamp:created+7200000,type:"save",groupId:4}];
     const responses=await Promise.all(events.map(e=>upload(code,token,[{relativePath:"exam_records/R/events.jsonl",content:JSON.stringify(e)+"\n"}])));
     expect(responses.map(r=>r.status)).toEqual([200,200]);
     const saved=fs.readFileSync(path.join(f.root,"S1/exam_records/R/events.jsonl"),"utf8").trim().split("\n").map(l=>JSON.parse(l));

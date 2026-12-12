@@ -64,6 +64,17 @@ export async function completeChat(c: any) {
     const sessionKey = c.get("sessionKey" as any) as any;
     const body = await c.req.json();
 
+    if (!Array.isArray(body.messages) || body.messages.length === 0) {
+      return c.json({ error: { code: "INVALID_MESSAGES", message: "A non-empty messages array is required." } }, 400);
+    }
+    const latestMessage = body.messages.at(-1);
+    if (latestMessage?.role === "user") {
+      const content = latestMessage.content;
+      const hasContent = typeof content === "string" ? content.trim().length > 0
+        : Array.isArray(content) && content.some((part: any) => part && (part.type !== "text" || (typeof part.text === "string" && part.text.trim())));
+      if (!hasContent) return c.json({ error: { code: "EMPTY_PROMPT", message: "Please enter a question before sending." } }, 400);
+    }
+
     const machineId =
       c.req.header("x-machine-id") || c.req.header("X-Machine-Id") || "";
 
@@ -882,6 +893,12 @@ export async function completeChat(c: any) {
 
     return streamSSE(c, async (stream) => {
       const toolCallConverter = new XmlToolCallConverter();
+      let interruptionReason: "client_disconnected" | "upstream_stream_error" | undefined;
+      stream.onAbort(() => {
+        interruptionReason = "client_disconnected";
+        upstreamAbortController.abort();
+        void reader.cancel().catch(() => {});
+      });
       let completionText = "";
       let accumulatedBuffer = "";
       let isTerminated = false;
@@ -1260,6 +1277,7 @@ export async function completeChat(c: any) {
           }
         }
       } catch (streamErr: any) {
+        interruptionReason ??= "upstream_stream_error";
         console.error("[Proxy] Stream relay error:", streamErr.message);
       } finally {
         try {
@@ -1313,6 +1331,7 @@ export async function completeChat(c: any) {
 
         const willClassifyStream =
           shouldClassify &&
+          !interruptionReason &&
           !isInlineCompletion &&
           !wasBlockedByGuardrail &&
           !hasAnyToolCalls;
@@ -1342,6 +1361,7 @@ export async function completeChat(c: any) {
                   activeConversationId,
                   requestStartTime,
                   requestEndTime,
+                  interruptionReason,
                 );
               } catch (err) {
                 console.error("[Logger] Stream logging error:", err);

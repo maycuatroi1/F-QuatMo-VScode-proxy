@@ -26,6 +26,7 @@ export async function logStudentInteraction(
   conversationId?: string,
   requestStartTime?: number,
   requestEndTime?: number,
+  interruptionReason?: "client_disconnected" | "upstream_stream_error",
 ) {
   const completedTime = requestEndTime || Date.now();
   let startTime = requestStartTime || completedTime;
@@ -46,6 +47,11 @@ export async function logStudentInteraction(
   const createdAtStr = new Date(startTime).toISOString();
   const completedAtStr = new Date(completedTime).toISOString();
   const responseDurationMs = Math.max(0, completedTime - startTime);
+  const turnState = {
+    ...(typeof body?.requestId === "string" && body.requestId ? { requestId: body.requestId } : {}),
+    status: interruptionReason ? "interrupted" : "completed",
+    ...(interruptionReason ? { interruptionReason, error: { code: "STREAM_INTERRUPTED", layer: "Stream Relay", message: "The response stream was interrupted." } } : {}),
+  };
 
   const userMessages =
     body?.messages?.filter((m: any) => m.role === "user") || [];
@@ -229,6 +235,7 @@ export async function logStudentInteraction(
         Date.now() - new Date(lastEntry.timestamp).getTime() < 300000;
 
       if (isContinuation && lastEntry) {
+        Object.assign(lastEntry, turnState);
         lastEntry.tokensConsumedTotal += totalConsumed;
         lastEntry.output = cleanCompletion;
         lastEntry.history = cleanHistory;
@@ -283,6 +290,7 @@ export async function logStudentInteraction(
         sessionEntry = lastEntry;
       } else {
         const newEntry: any = {
+          ...turnState,
           timestamp: completedAtStr,
           createdAt: createdAtStr,
           completedAt: completedAtStr,
@@ -447,6 +455,9 @@ export async function logStudentError(
     }
 
     const newEntry: any = {
+      ...(typeof body?.requestId === "string" && body.requestId ? { requestId: body.requestId } : {}),
+      ...(typeof body?.conversationId === "string" ? { conversationId: body.conversationId } : {}),
+      status: layer.includes("Guardrail") ? "blocked" : "error",
       timestamp: new Date().toISOString(),
       prompt: currentUserMsg,
       aiOption: currentAiOption,
