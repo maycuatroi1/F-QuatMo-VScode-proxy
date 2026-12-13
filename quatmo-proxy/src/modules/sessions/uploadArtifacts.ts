@@ -13,15 +13,36 @@ interface JsonlRecord {
 import { toMs } from "../../shared/sessionTime";
 export { toMs };
 
-export function invalidJsonlLine(buffer: Buffer): number | null {
-  const lines = buffer.toString("utf8").replace(/^\uFEFF/, "").split(/\r?\n/);
-  for (let index = 0; index < lines.length; index++) {
-    if (!lines[index].trim()) continue;
+export function invalidJsonlRecord(buffer: Buffer): { line: number; reason: string } | null {
+  const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+  let start = 0;
+  let lineNumber = 0;
+  while (start < buffer.length) {
+    lineNumber++;
+    const newline = buffer.indexOf(10, start);
+    const end = newline === -1 ? buffer.length : newline;
+    let line: string;
     try {
-      const record = JSON.parse(lines[index]);
-      if (!record || Array.isArray(record) || typeof record !== "object" ||
-          toMs(record.timestamp) === null || typeof record.type !== "string" || !record.type.trim()) return index + 1;
-    } catch { return index + 1; }
+      line = decoder.decode(buffer.subarray(start, end));
+    } catch {
+      return { line: lineNumber, reason: "Invalid UTF-8 encoding." };
+    }
+    start = end + 1;
+    if (lineNumber === 1) line = line.replace(/^\uFEFF/, "");
+    if (!line.trim()) continue;
+    let record: any;
+    try { record = JSON.parse(line); }
+    catch { return { line: lineNumber, reason: "Malformed JSON." }; }
+    if (!record || Array.isArray(record) || typeof record !== "object") {
+      return { line: lineNumber, reason: "A JSON object is required." };
+    }
+    const timestamp = toMs(record.timestamp);
+    if (timestamp === null || !Number.isFinite(new Date(timestamp).getTime())) {
+      return { line: lineNumber, reason: "A valid timestamp is required." };
+    }
+    if (typeof record.type !== "string" || !record.type.trim()) {
+      return { line: lineNumber, reason: "A non-empty type is required." };
+    }
   }
   return null;
 }
