@@ -279,81 +279,86 @@ async function completeChatRequest(c: any, onStreamStart = () => {}, onStreamDon
     let currentIemLabel: IemLabel = "none" as IemLabel;
     let currentIemConfidence = 0;
 
-    if (promptMode !== "standard") {
-      const clientKey = `${(finalSessionCode || "DEFAULT").toUpperCase()}:${(finalStudentId || "DEFAULT_USER").toUpperCase()}`;
-      await classifierConcurrencyController
-        .waitForClient(clientKey, 2000)
-        .catch(() => {});
+    // The input guard and prior-turn IEM wait are independent; upstream still waits for both.
+    const [, safetyResult] = await Promise.all([
+      (async () => {
+        if (promptMode !== "standard") {
+          const clientKey = `${(finalSessionCode || "DEFAULT").toUpperCase()}:${(finalStudentId || "DEFAULT_USER").toUpperCase()}`;
+          await classifierConcurrencyController
+            .waitForClient(clientKey, 2000)
+            .catch(() => {});
 
-      // Retrieve active IEM label from student's top-N sliding window classification history scoped to active conversation
-      const topNDecision = await getStudentTopNClassification(
+          // Retrieve active IEM label from student's top-N sliding window classification history scoped to active conversation
+          const topNDecision = await getStudentTopNClassification(
+            finalSessionCode,
+            finalStudentId,
+            token,
+            activeConversationId,
+          );
+          currentIemLabel = topNDecision.label;
+          currentIemConfidence = topNDecision.confidence;
+
+          console.log(
+            `[IEM Active Label] Student: ${finalStudentId} (${finalSessionCode})${activeConversationId ? ` [Conv: ${activeConversationId}]` : ""} | overallLabel (top5): ${currentIemLabel.toUpperCase()} | Confidence: ${currentIemConfidence.toFixed(2)} | Source: ${topNDecision.source}`,
+          );
+        } else {
+          console.log(
+            `[Prompt Mode] Standard chatbot mode active for ${finalStudentId} (${finalSessionCode}). Bypassing IEM classification.`,
+          );
+        }
+      })(),
+      (async () => {
+        if (!isUserPrompt || !Array.isArray(messages)) return null;
+        const inputSafetyStart = performance.now();
+        const result = await validateUserMessages(messages);
+        inputSafetyDuration = performance.now() - inputSafetyStart;
+        console.log(`[Perf] Input safety check took ${inputSafetyDuration.toFixed(0)}ms`);
+        return result;
+      })(),
+    ]);
+
+    if (safetyResult && !safetyResult.allowed && safetyResult.violation) {
+      const v = safetyResult.violation;
+      console.warn(
+        `[Safety] BLOCKED ${v.code} from clientId=${c.get("clientId" as any) || "unknown"} | evidence: ${v.evidence.join(", ")}`,
+      );
+      const errorMsg = v.message;
+      await logStudentError(
         finalSessionCode,
         finalStudentId,
-        token,
-        activeConversationId,
-      );
-      currentIemLabel = topNDecision.label;
-      currentIemConfidence = topNDecision.confidence;
-
-      console.log(
-        `[IEM Active Label] Student: ${finalStudentId} (${finalSessionCode})${activeConversationId ? ` [Conv: ${activeConversationId}]` : ""} | overallLabel (top5): ${currentIemLabel.toUpperCase()} | Confidence: ${currentIemConfidence.toFixed(2)} | Source: ${topNDecision.source}`,
-      );
-    } else {
-      console.log(
-        `[Prompt Mode] Standard chatbot mode active for ${finalStudentId} (${finalSessionCode}). Bypassing IEM classification.`,
-      );
-    }
-
-    if (isUserPrompt && messages && Array.isArray(messages)) {
-      const inputSafetyStart = performance.now();
-      const safetyResult = await validateUserMessages(messages);
-      inputSafetyDuration = performance.now() - inputSafetyStart;
-      console.log(
-        `[Perf] Input safety check took ${inputSafetyDuration.toFixed(0)}ms`,
-      );
-      if (!safetyResult.allowed && safetyResult.violation) {
-        const v = safetyResult.violation;
-        console.warn(
-          `[Safety] BLOCKED ${v.code} from clientId=${c.get("clientId" as any) || "unknown"} | evidence: ${v.evidence.join(", ")}`,
-        );
-        const errorMsg = v.message;
-        await logStudentError(
-          finalSessionCode,
-          finalStudentId,
-          currentAiOption,
-          body,
-          errorMsg,
-          "Input Safety Guardrail",
-          v.code,
-          400,
-          authMode === "session",
-          machineId,
-        ).catch(() => {});
-        if (body.stream) {
-          return streamSSE(c, async (stream) => {
-            const errChunk = {
-              choices: [
-                {
-                  index: 0,
-                  delta: { content: `\n\n**[${errorMsg}]**\n\n` },
-                  finish_reason: "error",
-                },
-              ],
-              error: {
-                message: errorMsg,
-                code: v.code,
-                type: v.type,
+        currentAiOption,
+        body,
+        errorMsg,
+        "Input Safety Guardrail",
+        v.code,
+        400,
+        authMode === "session",
+        machineId,
+      ).catch(() => {});
+      if (body.stream) {
+        return streamSSE(c, async (stream) => {
+          const errChunk = {
+            choices: [
+              {
+                index: 0,
+                delta: { content: `\n\n**[${errorMsg}]**\n\n` },
+                finish_reason: "error",
               },
-            };
-            await stream.writeSSE({ data: JSON.stringify(errChunk) });
-            await stream.writeSSE({ data: "[DONE]" });
-          });
-        }
-        return c.json(
-          { error: { message: errorMsg, code: v.code, type: v.type } },
-          400,
-        );
+            ],
+            error: {
+              message: errorMsg,
+              code: v.code,
+              type: v.type,
+            },
+          };
+          await stream.writeSSE({ data: JSON.stringify(errChunk) });
+          await stream.writeSSE({ data: "[DONE]" });
+        });
       }
+      return c.json(
+        { error: { message: errorMsg, code: v.code, type: v.type } },
+        400,
+      );
     }
     if (body.messages && Array.isArray(body.messages)) {
       const warningText =
