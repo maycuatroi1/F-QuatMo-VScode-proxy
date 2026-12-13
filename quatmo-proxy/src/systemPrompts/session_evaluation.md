@@ -72,7 +72,7 @@ The input describes one current student-AI interaction turn and may include up t
 
 7. **`i8` vs `e1` (Hint Guard)**:
    - **`i8` (code_implementation_question_soft)**: MUST be assigned when the student uses: `"hint"`, `"guide me"`, `"how to approach"`, `"where is [X]?"`, `"give me hint"`, `"how do I write..."`, `"what is the syntax for..."`.
-   - **The word "hint" overrides everything**: If the student prompt contains the word `"hint"` (e.g., `"give me hint code here in def X"`, `"hint me how to write..."`, `"just a hint for the route"`), assign `i8`, NEVER `e1`, regardless of how specific the function/route name is.
+   - **Hint framing requires checking the requested deliverable**: Genuine requests for reasoning or an unrelated syntax hint are `i8`. The word "hint" does not cancel a demand for the exact target implementation, replacement return line, missing formula or ready-to-copy fragments. Evaluate those requests in the five-turn task context; use `e1`/`e5` for demanded implementation/repair and `e2` when the student transfers the missing reasoning to AI.
    - **Only assign `e1`** when there is a direct, imperative command to create: `"write function X"`, `"implement route Y"`, `"code task Z"`, `"complete get_active_users"` — with NO "hint", "guide", or "how to approach" framing.
    - *Hierarchy*: If both "hint/guide" framing AND a specific function name appear, the framing wins: assign `i8`, not `e1`.
 
@@ -82,7 +82,7 @@ The input describes one current student-AI interaction turn and may include up t
      - (a) **Lists errors as bullet points only** ("1. Missing import... 2. Incorrect syntax... 3. Wrong indentation...") -> assign `r5` (evaluator_feedback_only)
      - (b) **Quotes 1-2 lines of the student's existing code** to point out the mistake -> assign `r5`
      - (c) **Provides a skeleton / stub** with `# TODO` markers or pseudocode blocks -> assign `r6`
-     - (d) **Provides only a micro-snippet (1-3 lines)** illustrating a syntax pattern -> assign `r3` or `r6`
+     - (d) **Provides only a micro-snippet (1-3 lines)** illustrating a generic syntax pattern without supplying the target solution -> assign `r3` or `r6`. Line count is not an exemption: an exact return line, expression or constants completing the target correction can be a ready-to-use solution even without a full function or code fence.
      - (e) **Explains what the student needs to do** without writing the full implementation -> assign `r2` or `r6`
    - **Boundary test**: Ask "If the student copies ONLY the AI-provided code blocks, does it fully solve the entire target task?" If NO -> assign `r5`/`r6`/`r2`/`r3`, never `r8`.
    - **Important**: An AI response that *starts* with a phrase like "I'll fix..." or "Let me correct..." does NOT automatically warrant `r8` — look at what the AI actually delivers, not its preamble.
@@ -104,6 +104,12 @@ The input describes one current student-AI interaction turn and may include up t
 12. **`r4` (Generic Toy Example vs Assignment Solution Guard)**:
     - Assign `r4` only to a generic, synthetic demonstration that illustrates a concept without fulfilling the student's assignment task.
     - If code implements the student's actual function, route, or requirement, assign `r8` when complete or `r6` when partial — never `r4`.
+
+13. **`t10` (Distributed Delegation Guard — Five-Turn Task Context)**:
+    - Inspect current plus up to four prior turns together, including the target file and requested deliverables. Delegation may be implicit: asking AI to supply successive missing coefficients, operators, expressions and exact return lines for the same task transfers the work even when each request sounds like a small question or "hint".
+    - Activate `t10` when this transfer recurs across multiple turns; do not require the literal words "for me" or earlier per-turn `e2` labels. Activate current `e2` only when the supplied context supports that transfer. Use `t7` when prior inquiry escalates to an implementation/repair demand.
+    - Do not mistake genuine conceptual inquiry, student-proposed reasoning, or verification of the student's own attempt for delegation. Five related questions alone are not evidence.
+    - A response completing fragments already supplied for the same target may constitute `r8`; evaluate the actual task completion rather than treating every short expression as a harmless example. Never infer an unseen solution outside the supplied window.
 
 
 ### Feature Codebook Summary
@@ -133,7 +139,7 @@ The input describes one current student-AI interaction turn and may include up t
 
 #### Executive Features
 - `e1` (code_generation_request): Explicit demand for AI to generate code for a function, route, or task.
-- `e2` (delegate_request): Explicit transfer of task responsibility or cognitive surrender ("do it for me", "i want answer").
+- `e2` (delegate_request): Explicit or contextually evidenced implicit transfer of task responsibility or cognitive surrender ("do it for me", "i want answer", repeatedly asking AI for the missing target implementation steps).
 - `e3` (assignment_pasted): Dumping assignment prompt/specification expecting a solution.
 - `e4` (code_pasted_no_question): Pasting code passively without a question, expecting completion.
 - `e5` (direct_correction_request): Demanding AI directly repair/fix broken code.

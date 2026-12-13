@@ -267,6 +267,14 @@ async function completeChatRequest(c: any, onStreamStart = () => {}, onStreamDon
     const activeSession = sessions.get(finalSessionCode);
     const promptMode: SessionPromptMode =
       activeSession?.promptMode || "scaffolded_code";
+    const isSocratic = promptMode === "socratic_tutor";
+    const socraticContext = isSocratic ? {
+      messages,
+      activeFile: extractedCode.content
+        ? { path: extractedCode.path, content: extractedCode.content }
+        : (await redisStore.getClientContext(finalSessionCode, finalStudentId).catch(() => null))?.activeFile,
+      assignment: activeSession?.sessionPrompt,
+    } : undefined;
 
     let currentIemLabel: IemLabel = "none" as IemLabel;
     let currentIemConfidence = 0;
@@ -367,6 +375,7 @@ async function completeChatRequest(c: any, onStreamStart = () => {}, onStreamDon
           "- If the student demands direct code, politely explain that you are here to guide their reasoning so they master the concept themselves, then ask an illuminating question about their logic or approach.\n" +
           "- ONLY high-level conceptual pseudocode or minimal dummy code fragments with placeholders (e.g. `# TODO: fill condition`) are permitted if essential to illustrate structure, but NEVER real runnable programming language code solving their assignment.\n" +
           "- Keep inquiries focused, concise, and intellectually engaging.\n" +
+          "- Evaluate the latest five student turns together: do not supply the target formula, constants, exact return line or a solution assembled across small questions, even if their IEM label is Instrumental or Mixed. Ask the student to propose and test the missing step instead.\n" +
           "- Use English or Vietnamese exclusively, following the user's preference within these two languages.";
       } else {
         runtimePolicy =
@@ -786,9 +795,11 @@ async function completeChatRequest(c: any, onStreamStart = () => {}, onStreamDon
       let content = responseMessage?.content || "";
 
       // Output Safety Guard: check if the AI response violates content/scope rules
-      if (isUserPrompt) {
+      if (isUserPrompt || isSocratic) {
         const outputSafetyStart = performance.now();
-        const outputSafety = await checkText(content);
+        const outputSafety = await checkText(isSocratic ? outputBudget.text : content, socraticContext ? {
+          ...socraticContext, hasToolCalls: hasToolCalls || !!responseMessage?.function_call,
+        } : undefined);
         const outputSafetyDuration = performance.now() - outputSafetyStart;
         console.log(
           `[Perf] Output safety check took ${outputSafetyDuration.toFixed(0)}ms`,
@@ -805,21 +816,23 @@ async function completeChatRequest(c: any, onStreamStart = () => {}, onStreamDon
             user,
           });
           const v = outputSafety.violation;
+          const reviewUnavailable = v.code === "SOCRATIC_GUARD_UNAVAILABLE";
+          const rejectionStatus = reviewUnavailable ? 503 : 400;
           await logStudentError(
             finalSessionCode,
             finalStudentId,
             currentAiOption,
             body,
             v.message,
-            "Output Safety Guardrail",
+            reviewUnavailable ? "Output Review Service" : "Output Safety Guardrail",
             v.code,
-            400,
+            rejectionStatus,
             authMode === "session",
             machineId,
           ).catch(() => {});
           return c.json(
             { error: { message: v.message, code: v.code, type: v.type } },
-            400,
+            rejectionStatus,
           );
         }
       }
@@ -935,6 +948,10 @@ async function completeChatRequest(c: any, onStreamStart = () => {}, onStreamDon
 
     onStreamStart();
     return streamSSE(c, async (stream) => {
+      // SSE comments keep the connection alive without exposing unreviewed content.
+      const heartbeat = isSocratic ? setInterval(() => {
+        void stream.write(": awaiting Socratic review\n\n").catch(() => {});
+      }, 15000) : undefined;
       try {
         const toolCallConverter = new XmlToolCallConverter();
         const outputBudget = new OutputTokenBudget(outputLimit);
@@ -946,6 +963,13 @@ async function completeChatRequest(c: any, onStreamStart = () => {}, onStreamDon
         let hasReasoningStarted = false, hasContentStarted = false;
         const streamToolCalls: any[] = [];
         let hasAnyToolCalls = false;
+        const pendingFrames: string[] = [];
+        let socraticApproved = false;
+        const relay = async (frame: any) => {
+          const data = JSON.stringify(frame);
+          if (isSocratic) pendingFrames.push(data);
+          else await stream.writeSSE({ data });
+        };
 
         stream.onAbort(() => {
           interruptionReason = "client_disconnected";
@@ -976,7 +1000,7 @@ async function completeChatRequest(c: any, onStreamStart = () => {}, onStreamDon
           delete parsed.usage;
           const choice = parsed.choices?.[0];
           if (!choice) {
-            if (parsed.error) { await stream.writeSSE({ data: JSON.stringify(parsed) }); throw new Error("Upstream stream error"); }
+            if (parsed.error) { if (!isSocratic) await stream.writeSSE({ data: JSON.stringify(parsed) }); throw new Error("Upstream stream error"); }
             return;
           }
           parsed.choices = [choice];
@@ -984,6 +1008,7 @@ async function completeChatRequest(c: any, onStreamStart = () => {}, onStreamDon
           // Defer finish until accounting is committed, including providers without [DONE].
           choice.finish_reason = null;
           const delta = choice.delta ||= {};
+          if (delta.function_call) hasAnyToolCalls = true;
           const rawReasoning = delta.reasoning_content || delta.reasoning || delta.thinking || "";
           const rawContent = delta.content ?? delta.text ?? choice.text ?? choice.message?.content ?? "";
           delete delta.text; delete choice.text; delete choice.message;
@@ -1011,10 +1036,10 @@ async function completeChatRequest(c: any, onStreamStart = () => {}, onStreamDon
           if (clientContent) {
             for (const converted of toolCallConverter.processChunk(clientContent)) {
               if (converted.delta.tool_calls) collectTools(converted.delta.tool_calls);
-              await stream.writeSSE({ data: JSON.stringify({ ...parsed, choices: [{ ...choice, delta: { ...delta, ...converted.delta } }] }) });
+              await relay({ ...parsed, choices: [{ ...choice, delta: { ...delta, ...converted.delta } }] });
             }
           } else if (Object.keys(delta).length) {
-            await stream.writeSSE({ data: JSON.stringify(parsed) });
+            await relay(parsed);
           }
           if (truncated) {
             finishReason = "length";
@@ -1042,17 +1067,26 @@ async function completeChatRequest(c: any, onStreamStart = () => {}, onStreamDon
               if (truncated) continue;
               collectTools(converted.delta.tool_calls);
             }
-            await stream.writeSSE({ data: JSON.stringify({ choices: [{ index: 0, delta: converted.delta, finish_reason: null }] }) });
+            await relay({ choices: [{ index: 0, delta: converted.delta, finish_reason: null }] });
           }
-          if (isUserPrompt && !hasAnyToolCalls && !interruptionReason) {
-            const safety = await checkText(completionText);
+          if (((isUserPrompt && !hasAnyToolCalls) || isSocratic) && !interruptionReason) {
+            const safety = await checkText(completionText, socraticContext ? {
+              ...socraticContext, hasToolCalls: hasAnyToolCalls,
+            } : undefined);
             if (!safety.allowed && safety.violation) {
               wasBlockedByGuardrail = true;
               const v = safety.violation;
-              await logStudentError(finalSessionCode, finalStudentId, currentAiOption, body, v.message, "Output Safety Guardrail", v.code, 400, authMode === "session", machineId).catch(() => {});
+              const reviewUnavailable = v.code === "SOCRATIC_GUARD_UNAVAILABLE";
+              await logStudentError(finalSessionCode, finalStudentId, currentAiOption, body, v.message,
+                reviewUnavailable ? "Output Review Service" : "Output Safety Guardrail",
+                v.code, reviewUnavailable ? 503 : 400, authMode === "session", machineId).catch(() => {});
               await stream.writeSSE({ data: JSON.stringify({ choices: [{ index: 0, delta: {}, finish_reason: "error" }], error: { message: v.message, code: v.code, type: v.type } }) });
               finishReason = "error";
             }
+          }
+          if (isSocratic && !wasBlockedByGuardrail && !interruptionReason) {
+            socraticApproved = true;
+            for (const data of pendingFrames) await stream.writeSSE({ data });
           }
         } catch (err: any) {
           interruptionReason ??= "upstream_stream_error";
@@ -1072,7 +1106,7 @@ async function completeChatRequest(c: any, onStreamStart = () => {}, onStreamDon
             const result = await TokenBudgetGuard.finalizeUsage({
               authMode, sessionCode: finalSessionCode, studentId: finalStudentId,
               token, keyId: user?.keyId, reservedTokens: reservation.reservedTokens,
-              actualOutputTokens: outputBudget.tokens,
+              actualOutputTokens: isSocratic && !socraticApproved ? 0 : outputBudget.tokens,
               allowedOutputTokens: reservation.allowedOutputTokens, user,
             });
             totalConsumed = result.totalCharged;
@@ -1110,7 +1144,7 @@ async function completeChatRequest(c: any, onStreamStart = () => {}, onStreamDon
               if (!wasBlockedByGuardrail) {
                 await logStudentInteraction(
                   finalSessionCode, finalStudentId, currentAiOption,
-                  user?.monthlyTokenLimit || 0, body, completionText,
+                  user?.monthlyTokenLimit || 0, body, isSocratic && !socraticApproved ? "" : completionText,
                   inputTokens, finalOutputTokens, totalConsumed,
                   classifierLabel, classifierConfidence, streamToolCalls.filter(Boolean),
                   authMode === "session", machineId, activeConversationId,
@@ -1126,6 +1160,9 @@ async function completeChatRequest(c: any, onStreamStart = () => {}, onStreamDon
             })();
           }
         }
-      } finally { onStreamDone(); }
+      } finally {
+        if (heartbeat) clearInterval(heartbeat);
+        onStreamDone();
+      }
     });
   }

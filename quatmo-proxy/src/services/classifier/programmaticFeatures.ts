@@ -158,7 +158,8 @@ export function calculateProgrammaticFeatures(
   if (lexicalDelegation) features.e2 = 1;
   const delegationCount = prior.filter(t => isDelegationRequest(t.prompt) ||
     (t.featureVector?.e2 ?? 0) > 0).length + Number(currentDelegation);
-  features.t10 = Number(delegationCount >= 2);
+  // A count can corroborate recurrence, but cannot disprove implicit delegation.
+  if (delegationCount >= 2) features.t10 = 1;
 
   const terminal = clientContext?.recentTerminal;
   if (terminal && (terminal.output || terminal.lastCommand || terminal.commandType || terminal.exitCode !== undefined)) {

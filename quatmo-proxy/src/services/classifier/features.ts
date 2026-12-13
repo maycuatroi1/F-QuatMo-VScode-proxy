@@ -52,7 +52,7 @@ export const FEATURE_SCHEMA = "fvs-codexgold-online-v3";
 export const PROG_TRUST: Readonly<Record<string, number>> = {
   e2: 0.70, // explicit, scoped implementation delegation only
   t4: 1.00, // observed current execution record; absent record => abstain
-  t10: 1.00, // count >= 2 within current + four prior turns, using semantic e2
+  t10: 1.00, // positive count >= 2 corroborates; otherwise abstain on implicit recurrence
   c1: 0.85, // current-side LCS coverage, comparable file and bounded work
   c5: 0.00, // semantic ownership; copying is a separate evidence veto below
 };
