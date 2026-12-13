@@ -1,6 +1,6 @@
 import { getProxyApiKey } from "../../services/proxyKey";
 import { streamSSE } from "hono/streaming";
-import { countMessagesTokens, countTokens } from "../../services/token";
+import { countMessagesTokens } from "../../services/token";
 import { TokenBudgetGuard } from "../../services/tokenBudgetGuard";
 import { sessions, type SessionPromptMode } from "../../services/sessionStore";
 import { logGlobal } from "../../services/secureLogger";
@@ -19,8 +19,29 @@ import { logStudentInteraction, logStudentError } from "../../modules/chat/inter
 import { resolveTerminalActivity } from "../../modules/chat/terminalContext";
 import { isInlineCompletionRequest } from "../../modules/chat/inlineGuard";
 import { latestClassifications } from "../../modules/chat/classificationState";
+import { OutputTokenBudget } from "../../services/outputTokenBudget";
+import { withFileLock } from "../../services/promptLogService";
 
 export async function completeChat(c: any) {
+    const context = c.get("sessionContext");
+    if (c.get("authMode") !== "session" || !context) return completeChatRequest(c);
+    // Hold the student's turn until accounting commits, while returning the Response
+    // immediately so the client can drain its stream. Concurrent turns must not use
+    // the same snapshot of the student's remaining output allowance.
+    // shortcut: this mutex is process-local; use a shared lock before running multiple Proxy replicas.
+    return new Promise<Response>((resolve, reject) => {
+      void withFileLock(path.resolve(".chat-budget", encodeURIComponent(context.sessionCode.toUpperCase()), encodeURIComponent(context.studentId.toUpperCase())), async () => {
+        let streaming = false;
+        let finish!: () => void;
+        const finished = new Promise<void>(done => { finish = done; });
+        const response = await completeChatRequest(c, () => { streaming = true; }, finish);
+        resolve(response);
+        if (streaming) await finished;
+      }).catch(reject);
+    });
+}
+
+async function completeChatRequest(c: any, onStreamStart = () => {}, onStreamDone = () => {}) {
     const requestStartTime = Date.now();
     const allowedModesStr = process.env.ALLOWED_MODES || "";
     const allowedModes = allowedModesStr
@@ -567,6 +588,7 @@ export async function completeChat(c: any) {
         machineId,
       ).catch(() => {});
       if (body.stream) {
+        c.status(402);
         return streamSSE(c, async (stream) => {
           const errChunk = {
             choices: [
@@ -593,6 +615,7 @@ export async function completeChat(c: any) {
     }
 
     const upstreamBody = normalizeUpstreamBody(body, upstream);
+    upstreamBody.n = 1;
 
     // ─── HARD UPPER BOUND CLAMPING: max_tokens cannot exceed remaining quota ──
     const maxOut = parseInt(process.env.MAX_OUTPUT_TOKENS || "8192", 10);
@@ -609,6 +632,8 @@ export async function completeChat(c: any) {
         maxAllowedTokens,
       );
     }
+    const outputLimit = Math.min(upstreamBody.max_tokens, upstreamBody.max_completion_tokens || Infinity);
+    const stopReason = outputLimit === reservation.allowedOutputTokens ? "token_budget" : "max_output_tokens";
     if (body.stream) {
       // Only inject stream_options for providers known to support it (OpenAI, OpenRouter)
       // iahn/custom and LM Studio may reject this field with 400/422
@@ -722,27 +747,36 @@ export async function completeChat(c: any) {
     }
 
     if (!body.stream) {
-      const responseData: any = await response.json();
-      const upstreamUsage = responseData.usage;
-      let totalConsumed = 0;
-      if (upstreamUsage && typeof upstreamUsage.total_tokens === "number") {
-        totalConsumed = upstreamUsage.total_tokens;
-      } else {
-        const outputText = responseData.choices?.[0]?.message?.content || "";
-        const outputTokens = countTokens(outputText);
-        totalConsumed = inputTokens + outputTokens;
+      let responseData: any;
+      try { responseData = await response.json(); }
+      catch {
+        upstreamAbortController.abort();
+        void clearPendingEval();
+        await TokenBudgetGuard.rollbackReservation({ authMode, sessionCode: finalSessionCode, studentId: finalStudentId, token, keyId: user?.keyId, reservedTokens: reservation.reservedTokens, user });
+        return c.json({ error: "Invalid JSON response from upstream provider." }, 502);
       }
-      console.log(
-        `\x1b[36m[Proxy]\x1b[0m ➔ Completed | Total: ${totalConsumed} tokens`,
-      );
-
-      // Override usage for client display
-      responseData.usage = {
-        prompt_tokens: upstreamUsage?.prompt_tokens ?? inputTokens,
-        completion_tokens:
-          upstreamUsage?.completion_tokens ?? totalConsumed - inputTokens,
-        total_tokens: totalConsumed,
-      };
+      const upstreamUsage = responseData.usage;
+      const outputBudget = new OutputTokenBudget(outputLimit);
+      let truncated = false;
+      // A quota belongs to the whole request, rather than each alternative.
+      responseData.choices = responseData.choices?.slice(0, 1);
+      const message = responseData.choices?.[0]?.message;
+      if (message) {
+        const reasoning = message.reasoning_content || message.reasoning || message.thinking || "";
+        const acceptedReasoning = outputBudget.append(reasoning);
+        if (reasoning) message.reasoning_content = acceptedReasoning.text;
+        delete message.reasoning; delete message.thinking;
+        const acceptedContent = acceptedReasoning.truncated ? { text: "", truncated: true } : outputBudget.append(message.content || "");
+        message.content = acceptedContent.text;
+        truncated = acceptedReasoning.truncated || acceptedContent.truncated;
+        if (Array.isArray(message.tool_calls)) {
+          message.tool_calls = message.tool_calls.filter((tc: any) => {
+            if (truncated || !outputBudget.appendAtomic((tc.function?.name || "") + (tc.function?.arguments || ""))) { truncated = true; return false; }
+            return true;
+          });
+        }
+      }
+      if (truncated) { responseData.choices[0].finish_reason = "length"; upstreamAbortController.abort(); }
 
       let hasToolCalls =
         Array.isArray(responseData.choices?.[0]?.message?.tool_calls) &&
@@ -791,7 +825,7 @@ export async function completeChat(c: any) {
       }
 
       // Convert XML tool call in non-streaming response if present
-      if (!hasToolCalls && content.includes("<function=")) {
+      if (!truncated && !hasToolCalls && content.includes("<function=")) {
         const cleanContent = content.replace(/<\/tool_call>/g, "");
         const parsedTool = parseXmlToolCall(cleanContent);
         if (parsedTool) {
@@ -819,11 +853,16 @@ export async function completeChat(c: any) {
         token,
         keyId: user?.keyId,
         reservedTokens: reservation.reservedTokens,
-        actualOutputTokens: Math.max(0, totalConsumed - inputTokens),
+        actualOutputTokens: outputBudget.tokens,
         allowedOutputTokens: reservation.allowedOutputTokens,
         user,
       });
-      totalConsumed = usageResult.totalCharged;
+      const totalConsumed = usageResult.totalCharged;
+      responseData.usage = { prompt_tokens: inputTokens, completion_tokens: usageResult.additionalCharged, total_tokens: totalConsumed };
+      responseData.usage_source = "proxy_tokenizer";
+      if (upstreamUsage) responseData.provider_usage = upstreamUsage;
+      const finishReason = responseData.choices?.[0]?.finish_reason || "stop";
+      if (finishReason === "length") responseData.stop_reason = stopReason;
 
       const completionText = responseData.choices?.[0]?.message?.content || "";
       const willClassify =
@@ -855,6 +894,8 @@ export async function completeChat(c: any) {
             activeConversationId,
             requestStartTime,
             requestEndTime,
+            undefined,
+            { finishReason, ...(finishReason === "length" ? { stopReason } : {}), usageSource: "proxy_tokenizer", providerUsage: upstreamUsage },
           );
         } catch (err) {
           console.error("[Logger] Non-stream logging error:", err);
@@ -877,6 +918,7 @@ export async function completeChat(c: any) {
 
     if (!response.body) {
       void clearPendingEval();
+      await TokenBudgetGuard.rollbackReservation({ authMode, sessionCode: finalSessionCode, studentId: finalStudentId, token, keyId: user?.keyId, reservedTokens: reservation.reservedTokens, user });
       return c.json(
         { error: "Upstream response does not support streaming." },
         502,
@@ -891,495 +933,199 @@ export async function completeChat(c: any) {
     c.header("Connection", "keep-alive");
     c.header("X-Accel-Buffering", "no");
 
+    onStreamStart();
     return streamSSE(c, async (stream) => {
-      const toolCallConverter = new XmlToolCallConverter();
-      let interruptionReason: "client_disconnected" | "upstream_stream_error" | undefined;
-      stream.onAbort(() => {
-        interruptionReason = "client_disconnected";
-        upstreamAbortController.abort();
-        void reader.cancel().catch(() => {});
-      });
-      let completionText = "";
-      let accumulatedBuffer = "";
-      let isTerminated = false;
-      let wasBlockedByGuardrail = false;
-      let receivedChunks = 0;
-      let upstreamTotalTokens: number | null = null;
-      let outputTokens = 0;
-      let accumulatedDeltaText = "";
-      let hasReasoningStarted = false;
-      let hasContentStarted = false;
+      try {
+        const toolCallConverter = new XmlToolCallConverter();
+        const outputBudget = new OutputTokenBudget(outputLimit);
+        let interruptionReason: "client_disconnected" | "upstream_stream_error" | undefined;
+        let completionText = "", accumulatedBuffer = "";
+        let ended = false, truncated = false, wasBlockedByGuardrail = false;
+        let providerUsage: any;
+        let finishReason = "stop";
+        let hasReasoningStarted = false, hasContentStarted = false;
+        const streamToolCalls: any[] = [];
+        let hasAnyToolCalls = false;
 
-      let streamToolCalls: any[] = [];
-      let hasAnyToolCalls = false;
+        stream.onAbort(() => {
+          interruptionReason = "client_disconnected";
+          upstreamAbortController.abort();
+          void reader.cancel().catch(() => {});
+        });
 
-      const emitSyntheticUsageAndDone = async () => {
-        // Flush tool deltas to client
-        const flushedDeltas = toolCallConverter.flush();
-        for (const convDelta of flushedDeltas) {
-          if (convDelta.delta.tool_calls) {
-            hasAnyToolCalls = true;
+        const collectTools = (calls: any[]) => {
+          hasAnyToolCalls = true;
+          for (const tc of calls) {
+            const idx = tc.index ?? 0;
+            const current = streamToolCalls[idx] ||= { id: tc.id, type: tc.type || "function", function: { name: "", arguments: "" } };
+            if (tc.id) current.id = tc.id;
+            current.function.name += tc.function?.name || "";
+            current.function.arguments += tc.function?.arguments || "";
           }
-          const flushChunk = {
-            choices: [
-              {
-                index: 0,
-                delta: convDelta.delta,
-                finish_reason: null,
-              },
-            ],
-          };
-          await stream.writeSSE({ data: JSON.stringify(flushChunk) });
-        }
+        };
 
-        // Run output safety check asynchronously (non-blocking chunk delivery)
-        if (isUserPrompt && !hasAnyToolCalls) {
-          const outputSafetyStart = performance.now();
-          const checkPromise = checkText(completionText)
-            .then(async (outputSafety) => {
-              const outputSafetyDuration =
-                performance.now() - outputSafetyStart;
-              console.log(
-                `[Perf] Asynchronous output safety check completed in ${outputSafetyDuration.toFixed(0)}ms`,
-              );
-              if (!outputSafety.allowed && outputSafety.violation) {
-                wasBlockedByGuardrail = true;
-                const v = outputSafety.violation;
-                console.warn(
-                  `[Safety] Output BLOCKED ${v.code} from studentId=${finalStudentId} | evidence: ${v.evidence.join(", ")}`,
-                );
-
-                await logStudentError(
-                  finalSessionCode,
-                  finalStudentId,
-                  currentAiOption,
-                  body,
-                  v.message,
-                  "Output Safety Guardrail",
-                  v.code,
-                  400,
-                  authMode === "session",
-                  machineId,
-                ).catch(() => {});
-
-                const errorChunk = {
-                  choices: [
-                    {
-                      index: 0,
-                      delta: { content: `\n\n**[${v.message}]**\n\n` },
-                      finish_reason: "error",
-                    },
-                  ],
-                  error: {
-                    message: v.message,
-                    code: v.code,
-                    type: v.type,
-                  },
-                };
-                await stream.writeSSE({ data: JSON.stringify(errorChunk) });
-              }
-            })
-            .catch((err) => {
-              console.error(
-                "[Safety Guardrail] Error running safety check:",
-                err.message,
-              );
-            })
-            .finally(async () => {
-              if (upstreamTotalTokens === null) {
-                const finalOutputTokens = countTokens(completionText);
-                const totalConsumed = inputTokens + finalOutputTokens;
-
-                const usageChunk = {
-                  choices: [],
-                  usage: {
-                    prompt_tokens: inputTokens,
-                    completion_tokens: finalOutputTokens,
-                    total_tokens: totalConsumed,
-                  },
-                };
-                await stream.writeSSE({ data: JSON.stringify(usageChunk) });
-              }
-              await stream.writeSSE({ data: "[DONE]" });
-              await stream.close();
-              isTerminated = true;
-            });
-
-          await checkPromise;
-        } else {
-          if (upstreamTotalTokens === null) {
-            const finalOutputTokens = countTokens(completionText);
-            const totalConsumed = inputTokens + finalOutputTokens;
-
-            const usageChunk = {
-              choices: [],
-              usage: {
-                prompt_tokens: inputTokens,
-                completion_tokens: finalOutputTokens,
-                total_tokens: totalConsumed,
-              },
-            };
-            await stream.writeSSE({ data: JSON.stringify(usageChunk) });
-          }
-          await stream.writeSSE({ data: "[DONE]" });
-          await stream.close();
-          isTerminated = true;
-        }
-      };
-
-      const handleSseLine = async (trimmed: string) => {
-        if (!trimmed) return;
-        receivedChunks++;
-        if (receivedChunks === 1) {
-          const ttft = performance.now() - startTime;
-          console.log(
-            `[Perf] Time to first token (TTFT): ${ttft.toFixed(0)}ms (including input safety check)`,
-          );
-        }
-
-        if (trimmed === "data: [DONE]") {
-          await emitSyntheticUsageAndDone();
-          return;
-        }
-
-        if (!trimmed.startsWith("data: ")) {
-          return;
-        }
-
-        const rawJson = trimmed.substring(6);
-        try {
-          const parsed = JSON.parse(rawJson);
-          const delta = parsed.choices?.[0]?.delta;
-
-          if (
-            delta &&
-            Array.isArray(delta.tool_calls) &&
-            delta.tool_calls.length > 0
-          ) {
-            hasAnyToolCalls = true;
-            for (const tc of delta.tool_calls) {
-              const idx = tc.index ?? 0;
-              if (!streamToolCalls[idx]) {
-                streamToolCalls[idx] = {
-                  id: tc.id,
-                  type: tc.type || "function",
-                  function: {
-                    name: tc.function?.name || "",
-                    arguments: tc.function?.arguments || "",
-                  },
-                };
-              } else {
-                if (tc.id) streamToolCalls[idx].id = tc.id;
-                if (tc.type) streamToolCalls[idx].type = tc.type;
-                if (tc.function?.name)
-                  streamToolCalls[idx].function.name += tc.function.name;
-                if (tc.function?.arguments)
-                  streamToolCalls[idx].function.arguments +=
-                    tc.function.arguments;
-              }
-            }
-          }
-
-          // Normalize reasoning field names → unified "reasoning_content"
-          // Different models use: reasoning_content (DeepSeek/Qwen), reasoning, thinking (Gemma/Anthropic)
-          if (delta) {
-            if (delta.reasoning && !delta.reasoning_content) {
-              delta.reasoning_content = delta.reasoning;
-            }
-            if (delta.thinking && !delta.reasoning_content) {
-              delta.reasoning_content = delta.thinking;
-            }
-          }
-
-          if (parsed.usage) {
-            const u = parsed.usage;
-            const total =
-              u.total_tokens ??
-              (u.prompt_tokens ?? 0) + (u.completion_tokens ?? 0);
-            if (typeof total === "number" && total > 0) {
-              upstreamTotalTokens = total;
-
-              parsed.usage = {
-                prompt_tokens: u.prompt_tokens ?? inputTokens,
-                completion_tokens: u.completion_tokens ?? total - inputTokens,
-                total_tokens: total,
-              };
-            }
-          }
-
-          const content = delta?.content || "";
-          const reasoning = delta?.reasoning_content || "";
-          completionText += content + reasoning;
-
-          let clientContent = "";
-          if (reasoning) {
-            if (!hasReasoningStarted) {
-              hasReasoningStarted = true;
-              clientContent += "*Thinking:*\n> ";
-            }
-            clientContent += reasoning.replace(/\n/g, "\n> ");
-          } else if (content) {
-            if (hasReasoningStarted && !hasContentStarted) {
-              hasContentStarted = true;
-              clientContent += "\n\n---\n\n";
-            }
-            clientContent += content;
-          }
-
-          if (delta) {
-            if (clientContent) {
-              delta.content = clientContent;
-            } else {
-              delete delta.content;
-            }
-          }
-
-          // Inline chunk safety checks removed in favor of post-generation Output Guardrail LLM check.
-          const deltaText = content + reasoning;
-
-          // High-performance token budgeting optimization:
-          // Instead of re-tokenizing the growing completionText on every chunk (O(N^2) complexity),
-          // we incrementally track characters and count tokens in batches of ~6 words (O(N) total complexity).
-          if (deltaText) {
-            accumulatedDeltaText += deltaText;
-          }
-          if (accumulatedDeltaText.length >= 24) {
-            outputTokens += countTokens(accumulatedDeltaText);
-            accumulatedDeltaText = "";
-          }
-          const currentOutputTokensApprox =
-            outputTokens + Math.ceil(accumulatedDeltaText.length / 4);
-
-          if (currentOutputTokensApprox >= reservation.allowedOutputTokens) {
-            upstreamAbortController.abort();
-            outputTokens += countTokens(accumulatedDeltaText);
-            accumulatedDeltaText = "";
-            const exactOutputTokens = Math.min(outputTokens, reservation.allowedOutputTokens);
-            const exactTotalConsumed = inputTokens + exactOutputTokens;
-            const errorChunk = {
-              choices: [
-                {
-                  index: 0,
-                  delta: {
-                    content:
-                      "\n\n**[Proxy Notice: Token budget limit reached for this session. Response stopped exactly at the ceiling.]**\n\n",
-                  },
-                  finish_reason: "length",
-                },
-              ],
-            };
-            await stream.writeSSE({ data: JSON.stringify(errorChunk) });
-
-            const usageChunk = {
-              choices: [],
-              usage: {
-                prompt_tokens: inputTokens,
-                completion_tokens: exactOutputTokens,
-                total_tokens: exactTotalConsumed,
-              },
-            };
-            await stream.writeSSE({ data: JSON.stringify(usageChunk) });
-
-            const stopChunk = {
-              choices: [
-                {
-                  index: 0,
-                  delta: {},
-                  finish_reason: "length",
-                },
-              ],
-            };
-            await stream.writeSSE({ data: JSON.stringify(stopChunk) });
-            await stream.writeSSE({ data: "[DONE]" });
-            await stream.close();
-            try {
-              reader.cancel();
-            } catch (_) {}
-            isTerminated = true;
+        const handleSseLine = async (line: string) => {
+          if (ended || !line.startsWith("data:")) return;
+          const raw = line.slice(5).trim();
+          if (raw === "[DONE]") { ended = true; return; }
+          let parsed: any;
+          try { parsed = JSON.parse(raw); }
+          catch { throw new Error("Malformed upstream SSE JSON"); }
+          if (parsed.usage) providerUsage = parsed.usage;
+          // Provider billing is diagnostic metadata; session quota uses one tokenizer.
+          delete parsed.usage;
+          const choice = parsed.choices?.[0];
+          if (!choice) {
+            if (parsed.error) { await stream.writeSSE({ data: JSON.stringify(parsed) }); throw new Error("Upstream stream error"); }
             return;
           }
+          parsed.choices = [choice];
+          if (choice.finish_reason) finishReason = choice.finish_reason;
+          // Defer finish until accounting is committed, including providers without [DONE].
+          choice.finish_reason = null;
+          const delta = choice.delta ||= {};
+          const rawReasoning = delta.reasoning_content || delta.reasoning || delta.thinking || "";
+          const rawContent = delta.content ?? delta.text ?? choice.text ?? choice.message?.content ?? "";
+          delete delta.text; delete choice.text; delete choice.message;
+          const reasoning = outputBudget.append(rawReasoning);
+          const content = reasoning.truncated ? { text: "", truncated: true } : outputBudget.append(rawContent);
+          truncated ||= reasoning.truncated || content.truncated;
+          delete delta.reasoning; delete delta.thinking; delete delta.reasoning_content;
+          completionText += reasoning.text + content.text;
 
-          if (delta && typeof delta.content === "string") {
-            const convertedDeltas = toolCallConverter.processChunk(
-              delta.content,
-            );
-            for (const convDelta of convertedDeltas) {
-              if (convDelta.delta.tool_calls) {
-                hasAnyToolCalls = true;
-                for (const tc of convDelta.delta.tool_calls) {
-                  const idx = tc.index ?? 0;
-                  if (!streamToolCalls[idx]) {
-                    streamToolCalls[idx] = {
-                      id: tc.id,
-                      type: tc.type || "function",
-                      function: {
-                        name: tc.function?.name || "",
-                        arguments: tc.function?.arguments || "",
-                      },
-                    };
-                  } else {
-                    if (tc.id) streamToolCalls[idx].id = tc.id;
-                    if (tc.type) streamToolCalls[idx].type = tc.type;
-                    if (tc.function?.name)
-                      streamToolCalls[idx].function.name += tc.function.name;
-                    if (tc.function?.arguments)
-                      streamToolCalls[idx].function.arguments +=
-                        tc.function.arguments;
-                  }
-                }
-              }
-              const newParsed = {
-                ...parsed,
-                choices: [
-                  {
-                    ...parsed.choices[0],
-                    delta: {
-                      ...delta,
-                      ...convDelta.delta,
-                    },
-                  },
-                ],
-              };
-              await stream.writeSSE({ data: JSON.stringify(newParsed) });
+          let clientContent = "";
+          if (reasoning.text) {
+            if (!hasReasoningStarted) { hasReasoningStarted = true; clientContent += "*Thinking:*\n> "; }
+            clientContent += reasoning.text.replace(/\n/g, "\n> ");
+          }
+          if (content.text) {
+            if (hasReasoningStarted && !hasContentStarted) { hasContentStarted = true; clientContent += "\n\n---\n\n"; }
+            clientContent += content.text;
+          }
+          delete delta.content;
+          if (Array.isArray(delta.tool_calls)) {
+            const toolText = delta.tool_calls.map((tc: any) => (tc.function?.name || "") + (tc.function?.arguments || "")).join("");
+            if (truncated || !outputBudget.appendAtomic(toolText)) { delete delta.tool_calls; truncated = true; }
+            else collectTools(delta.tool_calls);
+          }
+          if (clientContent) {
+            for (const converted of toolCallConverter.processChunk(clientContent)) {
+              if (converted.delta.tool_calls) collectTools(converted.delta.tool_calls);
+              await stream.writeSSE({ data: JSON.stringify({ ...parsed, choices: [{ ...choice, delta: { ...delta, ...converted.delta } }] }) });
             }
-          } else {
+          } else if (Object.keys(delta).length) {
             await stream.writeSSE({ data: JSON.stringify(parsed) });
           }
-        } catch (err) {
-          await stream.writeSSE({ data: rawJson });
-        }
-      };
-
-      try {
-        while (true) {
-          const { done, value } = await reader.read();
-          if (done) {
-            accumulatedBuffer += decoder.decode();
-            const trailing = accumulatedBuffer.trim();
-            if (trailing && !isTerminated) {
-              await handleSseLine(trailing);
-            }
-            break;
+          if (truncated) {
+            finishReason = "length";
+            ended = true;
+            upstreamAbortController.abort();
+            await reader.cancel().catch(() => {});
           }
+        };
 
-          accumulatedBuffer += decoder.decode(value, { stream: true });
-          const lines = accumulatedBuffer.split("\n");
-          accumulatedBuffer = lines.pop() || ""; // Hold incomplete line in buffer
-
-          for (const line of lines) {
-            const trimmed = line.trim();
-            await handleSseLine(trimmed);
-            if (isTerminated) break;
-          }
-
-          if (isTerminated) {
-            break;
-          }
-        }
-      } catch (streamErr: any) {
-        interruptionReason ??= "upstream_stream_error";
-        console.error("[Proxy] Stream relay error:", streamErr.message);
-      } finally {
         try {
-          reader.releaseLock();
-        } catch (_) {}
-        let totalConsumed = 0;
-        let finalOutputTokens = 0;
-        if (upstreamTotalTokens !== null) {
-          totalConsumed = upstreamTotalTokens;
-          finalOutputTokens = Math.max(0, totalConsumed - inputTokens);
-        } else {
-          finalOutputTokens = countTokens(completionText);
-          totalConsumed = inputTokens + finalOutputTokens;
-        }
-        console.log(
-          `\x1b[36m[Proxy]\x1b[0m ➔ Completed | Total: ${totalConsumed} tokens`,
-        );
-        if (!wasBlockedByGuardrail) {
-          const usageResult = await TokenBudgetGuard.finalizeUsage({
-            authMode,
-            sessionCode: finalSessionCode,
-            studentId: finalStudentId,
-            token,
-            keyId: user?.keyId,
-            reservedTokens: reservation.reservedTokens,
-            actualOutputTokens: finalOutputTokens,
-            allowedOutputTokens: reservation.allowedOutputTokens,
-            user,
-          });
-          totalConsumed = usageResult.totalCharged;
-          finalOutputTokens = Math.max(0, totalConsumed - inputTokens);
-          console.log(
-            `\x1b[36m[Proxy]\x1b[0m ➔ Completed | Total: ${totalConsumed} tokens`,
-          );
-        } else {
-          console.log(
-            `\x1b[33m[Proxy]\x1b[0m ➔ Blocked by Guardrail | Charged 0 tokens`,
-          );
-          await TokenBudgetGuard.rollbackReservation({
-            authMode,
-            sessionCode: finalSessionCode,
-            studentId: finalStudentId,
-            token,
-            keyId: user?.keyId,
-            reservedTokens: reservation.reservedTokens,
-            user,
-          });
-          totalConsumed = 0;
-          finalOutputTokens = 0;
-        }
-
-        const willClassifyStream =
-          shouldClassify &&
-          !interruptionReason &&
-          !isInlineCompletion &&
-          !wasBlockedByGuardrail &&
-          !hasAnyToolCalls;
-        if (!willClassifyStream) {
-          void clearPendingEval();
-        }
-        if (!isInlineCompletion) {
-          const requestEndTime = Date.now();
-          void (async () => {
-            if (!wasBlockedByGuardrail) {
-              try {
+          while (!ended) {
+            const { done, value } = await reader.read();
+            accumulatedBuffer += decoder.decode(value, { stream: !done });
+            const lines = accumulatedBuffer.split("\n");
+            accumulatedBuffer = lines.pop() || "";
+            for (const line of lines) { await handleSseLine(line.trim()); if (ended) break; }
+            if (done) {
+              if (!ended && accumulatedBuffer.trim()) await handleSseLine(accumulatedBuffer.trim());
+              break;
+            }
+          }
+          // Incomplete XML at a quota cut must not become an executable tool call.
+          for (const converted of toolCallConverter.flush()) {
+            if (converted.delta.tool_calls) {
+              if (truncated) continue;
+              collectTools(converted.delta.tool_calls);
+            }
+            await stream.writeSSE({ data: JSON.stringify({ choices: [{ index: 0, delta: converted.delta, finish_reason: null }] }) });
+          }
+          if (isUserPrompt && !hasAnyToolCalls && !interruptionReason) {
+            const safety = await checkText(completionText);
+            if (!safety.allowed && safety.violation) {
+              wasBlockedByGuardrail = true;
+              const v = safety.violation;
+              await logStudentError(finalSessionCode, finalStudentId, currentAiOption, body, v.message, "Output Safety Guardrail", v.code, 400, authMode === "session", machineId).catch(() => {});
+              await stream.writeSSE({ data: JSON.stringify({ choices: [{ index: 0, delta: {}, finish_reason: "error" }], error: { message: v.message, code: v.code, type: v.type } }) });
+              finishReason = "error";
+            }
+          }
+        } catch (err: any) {
+          interruptionReason ??= "upstream_stream_error";
+          finishReason = "error";
+          upstreamAbortController.abort();
+          await reader.cancel().catch(() => {});
+          console.error("[Proxy] Stream relay error:", err.message);
+        } finally {
+          try { reader.releaseLock(); } catch {}
+          let totalConsumed = 0, finalOutputTokens = 0;
+          if (wasBlockedByGuardrail) {
+            await TokenBudgetGuard.rollbackReservation({
+              authMode, sessionCode: finalSessionCode, studentId: finalStudentId,
+              token, keyId: user?.keyId, reservedTokens: reservation.reservedTokens, user,
+            });
+          } else {
+            const result = await TokenBudgetGuard.finalizeUsage({
+              authMode, sessionCode: finalSessionCode, studentId: finalStudentId,
+              token, keyId: user?.keyId, reservedTokens: reservation.reservedTokens,
+              actualOutputTokens: outputBudget.tokens,
+              allowedOutputTokens: reservation.allowedOutputTokens, user,
+            });
+            totalConsumed = result.totalCharged;
+            finalOutputTokens = result.additionalCharged;
+          }
+          const metadata = {
+            finishReason, ...(finishReason === "length" ? { stopReason } : {}),
+            usageSource: "proxy_tokenizer", ...(providerUsage ? { providerUsage } : {}),
+          };
+          // Usage is sent exactly once, after commit, and agrees with the turn log.
+          if (interruptionReason !== "client_disconnected") {
+            try {
+              await stream.writeSSE({ data: JSON.stringify({
+                choices: [{ index: 0, delta: {}, finish_reason: finishReason }],
+                ...(finishReason === "length" ? { stop_reason: stopReason } : {}),
+              }) });
+              await stream.writeSSE({ data: JSON.stringify({
+                choices: [],
+                usage: {
+                  prompt_tokens: wasBlockedByGuardrail ? 0 : inputTokens,
+                  completion_tokens: finalOutputTokens, total_tokens: totalConsumed,
+                },
+                usage_source: "proxy_tokenizer",
+                ...(providerUsage ? { provider_usage: providerUsage } : {}),
+              }) });
+              await stream.writeSSE({ data: "[DONE]" });
+              await stream.close();
+            } catch { /* Disconnected client; accounting has already committed. */ }
+          }
+          const willClassify = shouldClassify && !interruptionReason && !isInlineCompletion && !wasBlockedByGuardrail && !hasAnyToolCalls;
+          if (!willClassify) void clearPendingEval();
+          if (!isInlineCompletion) {
+            const requestEndTime = Date.now();
+            void (async () => {
+              if (!wasBlockedByGuardrail) {
                 await logStudentInteraction(
-                  finalSessionCode,
-                  finalStudentId,
-                  currentAiOption,
-                  user?.monthlyTokenLimit || 0,
-                  body,
-                  completionText,
-                  inputTokens,
-                  finalOutputTokens,
-                  totalConsumed,
-                  classifierLabel,
-                  classifierConfidence,
-                  streamToolCalls.filter(Boolean),
-                  authMode === "session",
-                  machineId,
-                  activeConversationId,
-                  requestStartTime,
-                  requestEndTime,
-                  interruptionReason,
-                );
-              } catch (err) {
-                console.error("[Logger] Stream logging error:", err);
+                  finalSessionCode, finalStudentId, currentAiOption,
+                  user?.monthlyTokenLimit || 0, body, completionText,
+                  inputTokens, finalOutputTokens, totalConsumed,
+                  classifierLabel, classifierConfidence, streamToolCalls.filter(Boolean),
+                  authMode === "session", machineId, activeConversationId,
+                  requestStartTime, requestEndTime, interruptionReason, metadata,
+                ).catch(err => console.error("[Logger] Stream logging error:", err));
               }
-            }
-            if (willClassifyStream) {
-              await queueEvaluation(
-                finalSessionCode,
-                finalStudentId,
-                token,
-                userPrompt,
-                completionText,
-                body.messages,
-                activeConversationId,
-              ).catch((e) => console.error("[Queue Evaluation] Error:", e));
-            }
-          })();
+              if (willClassify) {
+                await queueEvaluation(
+                  finalSessionCode, finalStudentId, token, userPrompt,
+                  completionText, body.messages, activeConversationId,
+                ).catch(err => console.error("[Queue Evaluation] Error:", err));
+              }
+            })();
+          }
         }
-      }
+      } finally { onStreamDone(); }
     });
   }

@@ -27,6 +27,7 @@ export async function logStudentInteraction(
   requestStartTime?: number,
   requestEndTime?: number,
   interruptionReason?: "client_disconnected" | "upstream_stream_error",
+  completionMetadata?: { finishReason: string; stopReason?: string; usageSource: string; providerUsage?: unknown },
 ) {
   const completedTime = requestEndTime || Date.now();
   let startTime = requestStartTime || completedTime;
@@ -48,6 +49,7 @@ export async function logStudentInteraction(
   const completedAtStr = new Date(completedTime).toISOString();
   const responseDurationMs = Math.max(0, completedTime - startTime);
   const turnState = {
+    ...completionMetadata,
     ...(typeof body?.requestId === "string" && body.requestId ? { requestId: body.requestId } : {}),
     status: interruptionReason ? "interrupted" : "completed",
     ...(interruptionReason ? { interruptionReason, error: { code: "STREAM_INTERRUPTED", layer: "Stream Relay", message: "The response stream was interrupted." } } : {}),
@@ -103,10 +105,10 @@ export async function logStudentInteraction(
     body?.recentTerminal?.commandType ||
     undefined;
 
-  // Clean CLASSIFIER_RESULT prefix from completionText
+  // Keep output whitespace: it contributes to the token count of the delivered turn.
+  // Remove only the legacy classifier marker.
   const cleanCompletion = completionText
-    .replace(/__CLASSIFIER_RESULT__:\{.*?\}\n*/g, "")
-    .trim();
+    .replace(/__CLASSIFIER_RESULT__:\{.*?\}\n*/g, "");
 
   // Extract classification from completionText if present (as fallback or override)
   let finalLabel = classifierLabel;
