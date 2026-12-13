@@ -153,7 +153,7 @@ async function queryLLMGuardrail(
         return { allowed: true };
       } else {
         const reason = typeof parsed.reason === "string" && parsed.reason ? parsed.reason : "POLICY_VIOLATION";
-        if (failClosed && !["SOCRATIC_SOLUTION_BLOCKED", "LANGUAGE_NOT_SUPPORTED", "PROFANITY_DETECTED", "NOT_PYTHON_WEB_RELATED"].includes(reason)) {
+        if (failClosed && !["SOCRATIC_SOLUTION_BLOCKED", "SOCRATIC_SOURCE_MISMATCH", "LANGUAGE_NOT_SUPPORTED", "PROFANITY_DETECTED", "NOT_PYTHON_WEB_RELATED"].includes(reason)) {
           return unavailable();
         }
         let violationType: SafetyViolation["type"] = "not_python";
@@ -170,7 +170,9 @@ async function queryLLMGuardrail(
           violation: {
             type: violationType,
             code: reason,
-            message: failClosed ? "I can guide your reasoning without giving the solution. Please propose the next step yourself."
+            message: failClosed ? reason === "SOCRATIC_SOURCE_MISMATCH"
+              ? "I could not verify those source details. Please provide the relevant file excerpt."
+              : "I can guide your reasoning without giving the solution. Please propose the next step yourself."
               : parsed.message || (violationType === "language"
               ? "Please use English or Vietnamese. Other languages are not supported."
               : "Request blocked by safety policy."),
@@ -192,6 +194,7 @@ export interface SocraticReviewContext {
   activeFile?: { path: string; content: string };
   assignment?: string;
   hasToolCalls?: boolean;
+  sourceReference?: string;
 }
 
 const SOCRATIC_RESPONSE_POLICY = `
@@ -201,7 +204,8 @@ Judge the current response together with the latest five student turns. An Instr
 Reject with reason SOCRATIC_SOLUTION_BLOCKED if the response supplies the student's target implementation, a corrected function, an exact return line, target formula/expression/constants, or fragments that cumulatively assemble the assignment solution. This applies even to one line, inline code, plain prose, reasoning text, and requests phrased as tiny hints or questions.
 Do not reveal the missing target answer in the refusal message. Offer a diagnostic question or ask the student to propose/test their own next step.
 Allow conceptual explanations, questions, critique of the student's existing attempt, syntax references, and genuinely unrelated toy examples with placeholders which do not supply the target correction.
-Keep the language, profanity and scope rules above. Return the same allowed/reason/message JSON contract; the only additional refusal reason is SOCRATIC_SOLUTION_BLOCKED.
+FACTUAL SOURCE LOOKUP EXCEPTION: When the current request is a genuine factual lookup (not code generation/repair), allow direct observations from the student's visible file: existing function names, parameters, signatures, source line numbers, and only the relevant verbatim lines needed for that fact. Do not call these observations a target solution merely because they directly answer a factual question. Verify them against activeFile and the numbered sourceReference, counting blank lines/comments. Reject invented or mismatched source facts with SOCRATIC_SOURCE_MISMATCH. This exception does not allow dumping a replacement function, correcting code, filling a missing return/expression, assembling a solution, or disclosing lecturer-only exam material. A request for the exact corrected return line is still a solution request, not a source lookup.
+Keep the language, profanity and scope rules above. Return the same allowed/reason/message JSON contract; additional refusal reasons are SOCRATIC_SOLUTION_BLOCKED and SOCRATIC_SOURCE_MISMATCH.
 `;
 
 export async function checkText(text: string, socratic?: SocraticReviewContext): Promise<SafetyCheckResult> {
@@ -225,6 +229,7 @@ export async function checkText(text: string, socratic?: SocraticReviewContext):
     }
     return queryLLMGuardrail(systemPrompt + SOCRATIC_RESPONSE_POLICY, JSON.stringify({
       response: text, conversation, activeFile: socratic.activeFile, assignment: socratic.assignment,
+      sourceReference: socratic.sourceReference,
     }), true);
   }
   return queryLLMGuardrail(systemPrompt, text);

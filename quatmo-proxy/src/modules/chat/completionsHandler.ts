@@ -21,6 +21,7 @@ import { isInlineCompletionRequest } from "../../modules/chat/inlineGuard";
 import { latestClassifications } from "../../modules/chat/classificationState";
 import { OutputTokenBudget } from "../../services/outputTokenBudget";
 import { withFileLock } from "../../services/promptLogService";
+import { buildSourceReference } from "../../services/sourceReference";
 
 export async function completeChat(c: any) {
     const context = c.get("sessionContext");
@@ -275,6 +276,7 @@ async function completeChatRequest(c: any, onStreamStart = () => {}, onStreamDon
         : (await redisStore.getClientContext(finalSessionCode, finalStudentId).catch(() => null))?.activeFile,
       assignment: activeSession?.sessionPrompt,
     } : undefined;
+    const sourceReference = socraticContext ? buildSourceReference(policyPrompt, socraticContext.activeFile) : "";
 
     let currentIemLabel: IemLabel = "none" as IemLabel;
     let currentIemConfidence = 0;
@@ -377,6 +379,7 @@ async function completeChatRequest(c: any, onStreamStart = () => {}, onStreamDon
           "\n\nRUNTIME TUTOR POLICY (STRICT SOCRATIC TUTOR - ZERO REAL CODE GENERATION):\n" +
           "- CRITICAL ENFORCEMENT: You are STRICTLY FORBIDDEN from generating real, runnable solution code, complete functions, copy-pasteable blocks, or direct code corrections for the student's assignment.\n" +
           "- Guide the student exclusively through Socratic questioning, algorithmic decomposition, boundary case analysis, and conceptual frameworks.\n" +
+          "- FACTUAL LOOKUP EXCEPTION (takes precedence over reflection-first/question-only wording): Answer direct factual questions about the student's visible file: existing function names, parameters, signatures, and source line numbers. Quote only relevant existing text verbatim; count blank lines/comments, use the numbered source reference when supplied, and say when evidence is missing. These are observations, not a generated solution. Never invent a symbol/line, provide a corrected return/expression, or reveal lecturer-only exam material under this exception.\n" +
           "- If the student demands direct code, politely explain that you are here to guide their reasoning so they master the concept themselves, then ask an illuminating question about their logic or approach.\n" +
           "- ONLY high-level conceptual pseudocode or minimal dummy code fragments with placeholders (e.g. `# TODO: fill condition`) are permitted if essential to illustrate structure, but NEVER real runnable programming language code solving their assignment.\n" +
           "- Keep inquiries focused, concise, and intellectually engaging.\n" +
@@ -446,6 +449,7 @@ async function completeChatRequest(c: any, onStreamStart = () => {}, onStreamDon
           runtimePolicy +
           CLIENT_COMMAND_PRECEDENCE_DIRECTIVE +
           sessionContextBlock +
+          sourceReference +
           warningText +
           ASSISTANT_SYSTEM_INSTRUCTION,
       };
@@ -803,7 +807,7 @@ async function completeChatRequest(c: any, onStreamStart = () => {}, onStreamDon
       if (isUserPrompt || isSocratic) {
         const outputSafetyStart = performance.now();
         const outputSafety = await checkText(isSocratic ? outputBudget.text : content, socraticContext ? {
-          ...socraticContext, hasToolCalls: hasToolCalls || !!responseMessage?.function_call,
+          ...socraticContext, sourceReference, hasToolCalls: hasToolCalls || !!responseMessage?.function_call,
         } : undefined);
         const outputSafetyDuration = performance.now() - outputSafetyStart;
         console.log(
@@ -1076,7 +1080,7 @@ async function completeChatRequest(c: any, onStreamStart = () => {}, onStreamDon
           }
           if (((isUserPrompt && !hasAnyToolCalls) || isSocratic) && !interruptionReason) {
             const safety = await checkText(completionText, socraticContext ? {
-              ...socraticContext, hasToolCalls: hasAnyToolCalls,
+              ...socraticContext, sourceReference, hasToolCalls: hasAnyToolCalls,
             } : undefined);
             if (!safety.allowed && safety.violation) {
               wasBlockedByGuardrail = true;
