@@ -310,9 +310,10 @@ async function completeChatRequest(c: any, onStreamStart = () => {}, onStreamDon
         }
       })(),
       (async () => {
-        if (!isUserPrompt || !Array.isArray(messages)) return null;
+        if (!Array.isArray(messages)) return null;
         const inputSafetyStart = performance.now();
-        const result = await validateUserMessages(messages);
+        // Client-supplied tool markers cannot bypass local confidentiality checks.
+        const result = await validateUserMessages(messages, { skipModel: !isUserPrompt });
         inputSafetyDuration = performance.now() - inputSafetyStart;
         console.log(`[Perf] Input safety check took ${inputSafetyDuration.toFixed(0)}ms`);
         return result;
