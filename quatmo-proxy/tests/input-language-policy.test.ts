@@ -28,7 +28,7 @@ const supported = [
 ];
 
 for (const stream of [false, true]) {
-      test(`English-only ${stream ? "SSE" : "JSON"}: non-English questions are blocked before budget/model; English/code remain usable`, async () => {
+  test(`English-only ${stream ? "SSE" : "JSON"}: non-English questions are blocked before budget/model; English/code remain usable`, async () => {
     const code = `INPUT11_${stream ? "SSE" : "JSON"}`, studentId = "ST001", now = Math.floor(Date.now() / 1000);
     sessions.set(code, {
       sessionCode: code, startTime: now, createdAt: Date.now(), durationMinutes: 60,
@@ -118,7 +118,7 @@ test("English-only: output language refusal retains its own type and useful defa
   process.env.CLASSIFIER_API_URL = "http://input11-output.test/v1";
   globalThis.fetch = (async () => Response.json({ choices: [{ message: { content: '{"allowed":false,"reason":"LANGUAGE_NOT_ENGLISH"}' } }] })) as typeof fetch;
   try {
-    expect(await checkText(unsupported[2])).toMatchObject({ allowed: false, violation: { type: "language", code: "LANGUAGE_NOT_ENGLISH", message: "Please use English only." } });
+    expect(await checkText(unsupported[2])).toMatchObject({ allowed: false, violation: { type: "vietnamese", code: "LANGUAGE_NOT_ENGLISH", message: "Please use English only." } });
   } finally {
     globalThis.fetch = oldFetch;
     if (previous === undefined) delete process.env.CLASSIFIER_API_URL; else process.env.CLASSIFIER_API_URL = previous;
