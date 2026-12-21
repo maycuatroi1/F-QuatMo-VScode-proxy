@@ -374,7 +374,7 @@ async function completeChatRequest(c: any, onStreamStart = () => {}, onStreamDon
           "- Be direct, helpful, and technically precise.\n" +
           "- Provide complete, clean, and functional code solutions, explanations, or debugging assistance as requested.\n" +
           "- Keep answers sharp, concise, and focused strictly on what the user asked.\n" +
-          "- Use English or Vietnamese exclusively, following the user's preference within these two languages.";
+          "- Respond 100% in English only.";
       } else if (promptMode === "socratic_tutor") {
         runtimePolicy =
           "\n\nRUNTIME TUTOR POLICY (STRICT SOCRATIC TUTOR - ZERO REAL CODE GENERATION):\n" +
@@ -385,7 +385,7 @@ async function completeChatRequest(c: any, onStreamStart = () => {}, onStreamDon
           "- ONLY high-level conceptual pseudocode or minimal dummy code fragments with placeholders (e.g. `# TODO: fill condition`) are permitted if essential to illustrate structure, but NEVER real runnable programming language code solving their assignment.\n" +
           "- Keep inquiries focused, concise, and intellectually engaging.\n" +
           "- Evaluate the latest five student turns together: do not supply the target formula, constants, exact return line or a solution assembled across small questions, even if their IEM label is Instrumental or Mixed. Ask the student to propose and test the missing step instead.\n" +
-          "- Use English or Vietnamese exclusively, following the user's preference within these two languages.";
+          "- Respond 100% in English only.";
       } else {
         runtimePolicy =
           "\n\nRUNTIME TUTOR POLICY (NATURAL & DEMAND-DRIVEN ASSISTANCE):\n" +
@@ -393,7 +393,7 @@ async function completeChatRequest(c: any, onStreamStart = () => {}, onStreamDon
           "- Demand-Driven: When asked conceptual or theoretical questions, explain clearly and concisely in text. When asked for code, examples, or bug fixes, provide clean, working code directly.\n" +
           "- Modular Code Generation: When asked for a large project or full application, do NOT dump an entire massive monolithic codebase or multiple full files in one response. Provide core architecture/skeleton and the primary foundational module first, guiding the student incrementally.\n" +
           "- Keep answers sharp, concise, and focused strictly on what the student asked.\n" +
-          "- Use English or Vietnamese exclusively, following the user's preference within these two languages.";
+          "- Respond 100% in English only.";
       }
 
       let sessionContextBlock = "";

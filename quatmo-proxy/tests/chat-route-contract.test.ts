@@ -53,7 +53,7 @@ test("chat plain/stream responses preserve upstream configuration and SSE wire f
     }
     expect(String(url)).toBe("http://chat-fixture.test/v1/chat/completions");
     seen.push(body);
-    const answer = body.messages.at(-1).content.includes("Giải thích") ? "Vòng lặp while lặp lại các câu lệnh." : "A while loop repeats statements.";
+    const answer = "A while loop repeats statements.";
     if (!body.stream) return Response.json({ choices: [{ message: { role: "assistant", content: answer } }], usage: { prompt_tokens: 10, completion_tokens: 8, total_tokens: 18 } });
     const chunks = [answer.slice(0, 15), answer.slice(15)].map((content) => 'data: ' + JSON.stringify({ id: "fixture", choices: [{ index: 0, delta: { content }, finish_reason: null }] }) + '\n\n');
     chunks.push('data: ' + JSON.stringify({ id: "fixture", choices: [{ index: 0, delta: {}, finish_reason: "stop" }] }) + '\n\ndata: [DONE]\n\n');
@@ -61,12 +61,12 @@ test("chat plain/stream responses preserve upstream configuration and SSE wire f
   }) as typeof fetch;
   const token = await userToken("SECHATWIRE");
   try {
-    for (const prompt of ["Explain a while loop in Python.", "Giải thích vòng lặp while trong Python.", "Giải thích while loop và print('xin chào') trong Python."]) {
+    for (const prompt of ["Explain a while loop in Python.", "Explain a while loop and print('hello') in Python.", "Describe the logic of a while loop in Python."]) {
       for (const stream of [false, true]) {
         const response = await app.request("/v1/chat/completions", { method: "POST", headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json", "x-client-type": "quatmo-code" },
           body: JSON.stringify({ model: "client-model", stream, max_tokens: 100000, messages: [{ role: "user", content: prompt }] }) });
         expect(response.status).toBe(200);
-        const expected = prompt.includes("Giải thích") ? "Vòng lặp while" : "A while loop";
+        const expected = "A while loop";
         if (stream) {
           expect(response.headers.get("Content-Type")).toContain("text/event-stream");
           const text = await response.text();
@@ -81,13 +81,12 @@ test("chat plain/stream responses preserve upstream configuration and SSE wire f
     for (const body of seen) {
       expect(body.model).toBe("gemma-fixture");
       expect(body.max_tokens).toBeLessThanOrEqual(256);
-      expect(body.messages[0].content).toContain("Vietnamese and English are both allowed");
-      expect(body.messages[0].content).not.toMatch(/English only|ONLY in English|NEVER use Vietnamese/i);
+      expect(body.messages[0].content).toMatch(/English only|ONLY in English/i);
     }
     expect(guardPrompts.length).toBeGreaterThanOrEqual(12);
     for (const prompt of guardPrompts) {
-      expect(prompt).toContain("Vietnamese and English are both allowed");
-      expect(prompt).not.toMatch(/English Only|LANGUAGE_NOT_ENGLISH/i);
+      expect(prompt).toContain("English Only");
+      expect(prompt).toContain("LANGUAGE_NOT_ENGLISH");
     }
   } finally {
     globalThis.fetch = oldFetch;

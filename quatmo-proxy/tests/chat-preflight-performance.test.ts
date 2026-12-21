@@ -43,7 +43,7 @@ for (const scenario of ["classification_finishes_first", "guard_finishes_first",
       if (String(url).includes("perf-guard")) {
         if (body.messages[0].content.includes("student's input")) {
           guardStarted = true; await guard.promise; guardDone = true;
-          return Response.json({ choices: [{ message: { content: JSON.stringify(scenario === "guard_rejects" ? { allowed: false, reason: "LANGUAGE_NOT_SUPPORTED", message: "Please use English or Vietnamese." } : { allowed: true }) } }] });
+          return Response.json({ choices: [{ message: { content: JSON.stringify(scenario === "guard_rejects" ? { allowed: false, reason: "LANGUAGE_NOT_ENGLISH", message: "Please use English only." } : { allowed: true }) } }] });
         }
         return Response.json({ choices: [{ message: { content: '{"allowed":true}' } }] });
       }

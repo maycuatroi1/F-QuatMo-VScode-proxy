@@ -17,23 +17,24 @@ const unsupported = [
   "如何理解 Python 函数 c_to_f 的摄氏到华氏转换？",
   "Python の c_to_f 関数で摂氏を華氏に変換する方法を教えてください。",
   "Comment comprendre la conversion Celsius en Fahrenheit dans la fonction Python c_to_f ?",
+  "Giải thích hàm c_to_f trong Python.",
 ];
 const supported = [
   "How should I reason about the Python function c_to_f?",
-  "Em nên suy luận về hàm c_to_f trong Python như thế nào?",
-  "Giải thích logic của c_to_f bằng English hoặc tiếng Việt.",
-  'Giải thích hàm c_to_f với ví dụ print("你好", "こんにちは", "bonjour").',
+  "Explain the logic of c_to_f in English.",
+  'Explain this Python function with print("你好", "こんにちは", "bonjour").',
+  'Please explain this Python code and keep its Vietnamese comment: def greet():\n    # In lời chào bằng tiếng Việt\n    return "Xin chào"',
   "def c_to_f(c):\n    return c * 9 / 5 + 32",
 ];
 
 for (const stream of [false, true]) {
-  test(`INPUT-11 ${stream ? "SSE" : "JSON"}: unsupported languages are Blocked before budget/model; EN/VI/code remain usable`, async () => {
+      test(`English-only ${stream ? "SSE" : "JSON"}: non-English questions are blocked before budget/model; English/code remain usable`, async () => {
     const code = `INPUT11_${stream ? "SSE" : "JSON"}`, studentId = "ST001", now = Math.floor(Date.now() / 1000);
     sessions.set(code, {
       sessionCode: code, startTime: now, createdAt: Date.now(), durationMinutes: 60,
       aiOption: "chatbot", aiValidityMinutes: 60, defaultTokenBudget: 1000000,
       allowedStudentIds: new Set([studentId]), promptMode: "socratic_tutor",
-      sessionPrompt: "Giảng viên cho phép sử dụng tiếng Việt trong hội thoại.",
+      sessionPrompt: "The instructor permits conversational questions about the assignment.",
     });
     sessionStates.set(`${code}:${studentId}`, { sessionCode: code, studentId, loginTimestamp: now, hasLoggedIn: true, reassigned: false, tokensConsumed: 0 });
     const jwt = await sign({ sessionCode: code, studentId, loginTime: now, sessionEndTime: now + 3600, aiValidityMinutes: 60, exp: now + 3600 }, getJwtSecret(), "HS256");
@@ -51,24 +52,24 @@ for (const stream of [false, true]) {
       if (String(url).includes("input11-guard")) {
         const policy = body.messages?.[0]?.content || "";
         if (policy.includes("guardrail")) {
-          expect(policy).toContain("LANGUAGE_NOT_SUPPORTED");
-          expect(policy).toContain("Vietnamese and English are both allowed");
+          expect(policy).toContain("LANGUAGE_NOT_ENGLISH");
+          expect(policy).toContain("English Only");
           expect(policy).not.toMatch(/Do NOT reject (?:a prompt|a response) solely because of its language/);
           if (policy.includes("student's input")) {
             inputChecks++;
             expect(policy).toContain("code");
             const reject = unsupported.includes(body.messages[1].content.trim());
-            return Response.json({ choices: [{ message: { content: JSON.stringify(reject ? { allowed: false, reason: "LANGUAGE_NOT_SUPPORTED" } : { allowed: true }) } }] });
+            return Response.json({ choices: [{ message: { content: JSON.stringify(reject ? { allowed: false, reason: "LANGUAGE_NOT_ENGLISH" } : { allowed: true }) } }] });
           }
         }
         return Response.json({ choices: [{ message: { content: '{"allowed":true}' } }] });
       }
       chatCalls++;
       const system = body.messages[0].content;
-      expect(system).toContain("English or Vietnamese");
+      expect(system).toContain("ONLY in English");
       expect(system).toContain("STRICT SOCRATIC TUTOR");
       expect(system).toContain("FORBIDDEN from generating real, runnable solution code");
-      const answer = "Em nghĩ phép chuyển đổi c_to_f cần những bước nào?";
+      const answer = "What steps do you think the c_to_f conversion needs?";
       if (!stream) return Response.json({ choices: [{ message: { content: answer }, finish_reason: "stop" }] });
       return new Response('data: ' + JSON.stringify({ choices: [{ delta: { content: answer }, finish_reason: "stop" }] }) + '\n\ndata: [DONE]\n\n');
     }) as typeof fetch;
@@ -83,17 +84,17 @@ for (const stream of [false, true]) {
         const raw = await response.text();
         if (unsupported.includes(prompt)) {
           expect(response.status).toBe(stream ? 200 : 400);
-          expect(raw).toContain("LANGUAGE_NOT_SUPPORTED");
-          expect(raw).toContain("English or Vietnamese");
+          expect(raw).toContain("LANGUAGE_NOT_ENGLISH");
+          expect(raw).toContain("English only");
           expect(chatCalls).toBe(0); expect(reserve).not.toHaveBeenCalled();
           expect(evaluation.mock.calls.filter(args => args[0] === code)).toHaveLength(0);
           expect(sessionStates.get(`${code}:${studentId}`)?.tokensConsumed).toBe(0);
           const log = JSON.parse(fs.readFileSync(path.resolve("logs/sessions", code, `${studentId}.json`), "utf8"));
-          expect(log.find((entry: any) => entry.requestId === requestId)).toMatchObject({ status: "blocked", error: { code: "LANGUAGE_NOT_SUPPORTED", layer: "Input Safety Guardrail" } });
+          expect(log.find((entry: any) => entry.requestId === requestId)).toMatchObject({ status: "blocked", error: { code: "LANGUAGE_NOT_ENGLISH", layer: "Input Safety Guardrail" } });
         } else {
           expect(response.status).toBe(200);
           expect(raw).toContain("c_to_f");
-          expect(raw).not.toContain('"code":"LANGUAGE_NOT_SUPPORTED"');
+          expect(raw).not.toContain('"code":"LANGUAGE_NOT_ENGLISH"');
           // Await this turn's asynchronous log/evaluation dispatch before restoring mocks.
           for (let wait = 0; wait < 100 && !evaluation.mock.calls.some(args => args[0] === code && args[6] === requestId); wait++) {
             await new Promise(resolve => setTimeout(resolve, 5));
@@ -112,12 +113,12 @@ for (const stream of [false, true]) {
   });
 }
 
-test("INPUT-11: output language refusal retains its own type and a useful default message", async () => {
+test("English-only: output language refusal retains its own type and useful default message", async () => {
   const oldFetch = globalThis.fetch, previous = process.env.CLASSIFIER_API_URL;
   process.env.CLASSIFIER_API_URL = "http://input11-output.test/v1";
-  globalThis.fetch = (async () => Response.json({ choices: [{ message: { content: '{"allowed":false,"reason":"LANGUAGE_NOT_SUPPORTED"}' } }] })) as typeof fetch;
+  globalThis.fetch = (async () => Response.json({ choices: [{ message: { content: '{"allowed":false,"reason":"LANGUAGE_NOT_ENGLISH"}' } }] })) as typeof fetch;
   try {
-    expect(await checkText(unsupported[2])).toMatchObject({ allowed: false, violation: { type: "language", code: "LANGUAGE_NOT_SUPPORTED", message: "Please use English or Vietnamese. Other languages are not supported." } });
+    expect(await checkText(unsupported[2])).toMatchObject({ allowed: false, violation: { type: "language", code: "LANGUAGE_NOT_ENGLISH", message: "Please use English only." } });
   } finally {
     globalThis.fetch = oldFetch;
     if (previous === undefined) delete process.env.CLASSIFIER_API_URL; else process.env.CLASSIFIER_API_URL = previous;
