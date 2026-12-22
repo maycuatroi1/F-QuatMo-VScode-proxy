@@ -959,8 +959,9 @@ async function completeChatRequest(c: any, onStreamStart = () => {}, onStreamDon
     onStreamStart();
     return streamSSE(c, async (stream) => {
       // SSE comments keep the connection alive without exposing unreviewed content.
-      const heartbeat = isSocratic ? setInterval(() => {
-        void stream.write(": awaiting Socratic review\n\n").catch(() => {});
+      const mustHoldForOutputReview = isUserPrompt || isSocratic;
+      const heartbeat = mustHoldForOutputReview ? setInterval(() => {
+        void stream.write(": awaiting output review\n\n").catch(() => {});
       }, 15000) : undefined;
       try {
         const toolCallConverter = new XmlToolCallConverter();
@@ -977,7 +978,7 @@ async function completeChatRequest(c: any, onStreamStart = () => {}, onStreamDon
         let socraticApproved = false;
         const relay = async (frame: any) => {
           const data = JSON.stringify(frame);
-          if (isSocratic) pendingFrames.push(data);
+          if (mustHoldForOutputReview) pendingFrames.push(data);
           else await stream.writeSSE({ data });
         };
 
@@ -1094,8 +1095,8 @@ async function completeChatRequest(c: any, onStreamStart = () => {}, onStreamDon
               finishReason = "error";
             }
           }
-          if (isSocratic && !wasBlockedByGuardrail && !interruptionReason) {
-            socraticApproved = true;
+          if (mustHoldForOutputReview && !wasBlockedByGuardrail && !interruptionReason) {
+            if (isSocratic) socraticApproved = true;
             for (const data of pendingFrames) await stream.writeSSE({ data });
           }
         } catch (err: any) {

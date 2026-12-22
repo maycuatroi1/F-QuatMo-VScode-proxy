@@ -45,8 +45,9 @@ for (const stream of [false, true]) {
     process.env.CUSTOM_BASE_URL = "http://input11-chat.test/v1";
     const oldFetch = globalThis.fetch;
     const reserve = spyOn(TokenBudgetGuard, "preReserveTokens");
+    const rollback = spyOn(TokenBudgetGuard, "rollbackReservation");
     const evaluation = spyOn(classifier, "queueEvaluation").mockResolvedValue(null);
-    let chatCalls = 0, inputChecks = 0;
+    let chatCalls = 0, inputChecks = 0, rejectOutput = false;
     globalThis.fetch = (async (url: any, init: any) => {
       const body = JSON.parse(init.body);
       if (String(url).includes("input11-guard")) {
@@ -61,6 +62,7 @@ for (const stream of [false, true]) {
             const reject = unsupported.includes(body.messages[1].content.trim());
             return Response.json({ choices: [{ message: { content: JSON.stringify(reject ? { allowed: false, reason: "LANGUAGE_NOT_ENGLISH" } : { allowed: true }) } }] });
           }
+          if (rejectOutput) return Response.json({ choices: [{ message: { content: '{"allowed":false,"reason":"LANGUAGE_NOT_ENGLISH"}' } }] });
         }
         return Response.json({ choices: [{ message: { content: '{"allowed":true}' } }] });
       }
@@ -69,7 +71,7 @@ for (const stream of [false, true]) {
       expect(system).toContain("ONLY in English");
       expect(system).toContain("STRICT SOCRATIC TUTOR");
       expect(system).toContain("FORBIDDEN from generating real, runnable solution code");
-      const answer = "What steps do you think the c_to_f conversion needs?";
+      const answer = rejectOutput ? "Xin chào! Đây là câu trả lời tiếng Việt." : "What steps do you think the c_to_f conversion needs?";
       if (!stream) return Response.json({ choices: [{ message: { content: answer }, finish_reason: "stop" }] });
       return new Response('data: ' + JSON.stringify({ choices: [{ delta: { content: answer }, finish_reason: "stop" }] }) + '\n\ndata: [DONE]\n\n');
     }) as typeof fetch;
@@ -105,8 +107,26 @@ for (const stream of [false, true]) {
       expect(inputChecks).toBe(unsupported.length + supported.length);
       expect(chatCalls).toBe(supported.length);
       expect(evaluation.mock.calls.filter(args => args[0] === code)).toHaveLength(supported.length);
+      if (stream) {
+        const beforeRejectedTurn = sessionStates.get(`${code}:${studentId}`)?.tokensConsumed;
+        rejectOutput = true;
+        const requestId = `INPUT11-${code}-blocked-output`;
+        const response = await app.request("/chat/completions", {
+          method: "POST", headers: { Authorization: `Bearer ${jwt}`, "Content-Type": "application/json", "x-client-type": "quatmo-code" },
+          body: JSON.stringify({ requestId, conversationId: requestId, stream: true, messages: [{ role: "user", content: "Explain this in English." }] }),
+        });
+        const raw = await response.text();
+        expect(response.status).toBe(200);
+        expect(raw).toContain("LANGUAGE_NOT_ENGLISH");
+        expect(raw).toContain("Please use English only.");
+        expect(raw).not.toContain("Xin chào");
+        expect(raw).not.toContain("Đây là câu trả lời tiếng Việt");
+        expect(rollback).toHaveBeenCalledTimes(1);
+        expect(sessionStates.get(`${code}:${studentId}`)?.tokensConsumed).toBe(beforeRejectedTurn);
+        expect(evaluation.mock.calls.filter(args => args[0] === code)).toHaveLength(supported.length);
+      }
     } finally {
-      reserve.mockRestore(); evaluation.mockRestore(); globalThis.fetch = oldFetch;
+      rollback.mockRestore(); reserve.mockRestore(); evaluation.mockRestore(); globalThis.fetch = oldFetch;
       for (const name of names) { if (previous[name] === undefined) delete process.env[name]; else process.env[name] = previous[name]; }
       sessions.delete(code); sessionStates.delete(`${code}:${studentId}`);
     }
